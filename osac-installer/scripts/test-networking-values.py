@@ -419,6 +419,41 @@ class ManifestsTest(unittest.TestCase):
         for aap_name in aap_jobs:
             self.assertLess(hub, hook_weight(find(docs, "Job", aap_name)), aap_name)
 
+    def test_platform_prerequisites_precede_the_aap_hooks(self):
+        # Cluster versions and the local storage registration need only the
+        # fulfillment API and the chart's own resources. Both must run before
+        # the AAP hooks so a stalled AAP stage does not leave an installation
+        # without versions or storage.
+        docs = render(
+            {
+                "clusterVersions": {
+                    "enabled": True,
+                    "versions": [
+                        {"version": "4.20.0", "image": "quay.io/openshift-release-dev/ocp-release:4.20.0-multi"}
+                    ],
+                },
+                "lvms": {"enabled": True},
+            }
+        )
+        bootstrap = hook_weight(find(docs, "Job", "osac-aap-bootstrap"))
+        seed = hook_weight(find(docs, "Job", "seed-cluster-versions"))
+        storage = hook_weight(find(docs, "Job", "register-local-storage"))
+        self.assertLess(seed, bootstrap, "seed-cluster-versions runs after the AAP stage")
+        self.assertLess(storage, bootstrap, "register-local-storage runs after the AAP stage")
+        self.assertLess(seed, storage, "cluster versions are seeded before local storage")
+
+        # The same rule holds for every hook outside the AAP stage: none of
+        # them may be ordered after the first AAP hook.
+        aap_hooks = {"osac-aap-bootstrap", "osac-aap-create-token", "osac-publish-templates"}
+        for doc in docs:
+            annotations = doc["metadata"].get("annotations") or {}
+            if "post-install" not in annotations.get("helm.sh/hook", ""):
+                continue
+            name = doc["metadata"]["name"]
+            if name in aap_hooks:
+                continue
+            self.assertLess(hook_weight(doc), bootstrap, name)
+
     def test_disabling_operator_manager_registration_keeps_installer_managers(self):
         docs = render({"operator": {"networkManagers": {"enabled": False}}})
         cudn_registration = find(docs, "ConfigMap", "osac-network-k8s-manager-cudn-evpn")
