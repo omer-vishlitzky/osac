@@ -1,4 +1,8 @@
 {{- if .Values.hubAccess.enabled }}
+{{/* Weight 6: the hub is a prerequisite for every tenant's default
+     networking, and nothing here needs AAP. It runs before the AAP hooks
+     (weights 8 through 20) so a slow or aborted AAP stage cannot leave an
+     installation without a hub. */}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -8,7 +12,7 @@ metadata:
     {{- include "osac.labels" . | nindent 4 }}
   annotations:
     "helm.sh/hook": post-install,post-upgrade
-    "helm.sh/hook-weight": "25"
+    "helm.sh/hook-weight": "6"
     "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
 rules:
 - apiGroups: [""]
@@ -25,7 +29,7 @@ metadata:
     {{- include "osac.labels" . | nindent 4 }}
   annotations:
     "helm.sh/hook": post-install,post-upgrade
-    "helm.sh/hook-weight": "25"
+    "helm.sh/hook-weight": "6"
     "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
 roleRef:
   apiGroup: rbac.authorization.k8s.io
@@ -45,7 +49,7 @@ metadata:
     {{- include "osac.labels" . | nindent 4 }}
   annotations:
     "helm.sh/hook": post-install,post-upgrade
-    "helm.sh/hook-weight": "25"
+    "helm.sh/hook-weight": "6"
     "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
     "helm.sh/hook-output-log-policy": hook-failed
 spec:

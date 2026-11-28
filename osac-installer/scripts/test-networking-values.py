@@ -107,6 +107,10 @@ def step_input(docs: list[dict]) -> dict:
     return json.loads(container_env(find(docs, "Job", "create-network-class"))["NETWORK_CLASS_STEP_INPUT"])
 
 
+def hook_weight(doc: dict) -> int:
+    return int(doc["metadata"]["annotations"]["helm.sh/hook-weight"])
+
+
 class RenderFailureCase(unittest.TestCase):
     def assert_fails(self, message: str, *overrides: dict, args: tuple[str, ...] = ()):
         result = helm(*overrides, args=args)
@@ -392,6 +396,29 @@ class DefaultsTest(RenderFailureCase):
 
 
 class ManifestsTest(unittest.TestCase):
+    def test_networking_hooks_precede_the_aap_hooks(self):
+        # The hub and the default NetworkClass are prerequisites for every
+        # tenant's default networking. Neither needs AAP, so both must run
+        # before the AAP hooks: a slow or aborted AAP stage (the publish hook
+        # has waited more than 20 minutes) must not leave an installation
+        # whose tenants wait forever for default networking.
+        aap_jobs = ("osac-aap-bootstrap", "osac-publish-templates")
+
+        docs = render()
+        network_class = hook_weight(find(docs, "Job", "create-network-class"))
+        for aap_name in aap_jobs:
+            self.assertLess(network_class, hook_weight(find(docs, "Job", aap_name)), aap_name)
+        self.assertLess(
+            hook_weight(find(docs, "ConfigMap", "network-class-step")),
+            network_class,
+            "the step script must exist before its Job starts",
+        )
+
+        docs = render({"hubAccess": {"enabled": True}})
+        hub = hook_weight(find(docs, "Job", "fulfillment-create-hub"))
+        for aap_name in aap_jobs:
+            self.assertLess(hub, hook_weight(find(docs, "Job", aap_name)), aap_name)
+
     def test_disabling_operator_manager_registration_keeps_installer_managers(self):
         docs = render({"operator": {"networkManagers": {"enabled": False}}})
         cudn_registration = find(docs, "ConfigMap", "osac-network-k8s-manager-cudn-evpn")
