@@ -145,10 +145,10 @@ func Cmd() *cobra.Command {
 		kafkaTopicPrefixFlagHelp,
 	)
 	flags.StringVar(
-		&runner.args.kafkaConsumerGroupPrefix,
-		"kafka-consumer-group-prefix",
-		servers.DefaultConsumerGroupPrefix,
-		kafkaConsumerGroupPrefixFlagHelp,
+		&runner.args.kafkaGroupPrefix,
+		"kafka-group-prefix",
+		servers.DefaultGroupPrefix,
+		kafkaGroupPrefixFlagHelp,
 	)
 	flags.StringSliceVar(
 		&runner.args.trustedTokenIssuers,
@@ -239,7 +239,7 @@ type runnerContext struct {
 	args   struct {
 		caFiles                  []string
 		kafkaTopicPrefix         string
-		kafkaConsumerGroupPrefix string
+		kafkaGroupPrefix         string
 		authType                 string
 		externalAuthAddress      string
 		trustedTokenIssuers      []string
@@ -966,7 +966,7 @@ func (c *runnerContext) run(cmd *cobra.Command, argv []string) error { //nolint:
 		SetKafkaConfig(kafkaConfig).
 		SetKafkaBrokers(kafkaBrokers...).
 		SetKafkaTopicPrefix(c.args.kafkaTopicPrefix).
-		SetKafkaConsumerGroupPrefix(c.args.kafkaConsumerGroupPrefix).
+		SetKafkaGroupPrefix(c.args.kafkaGroupPrefix).
 		Build()
 	if err != nil {
 		return fmt.Errorf("failed to create private events server: %w", err)
@@ -1069,10 +1069,9 @@ const kafkaTopicPrefixFlagHelp = `
 _PREFIX_ - Prefix of the Kafka topics that contain fulfillment events.
 `
 
-const kafkaConsumerGroupPrefixFlagHelp = `
-_PREFIX_ - Prefix prepended to the group name of a grouped events watch to
-form the Kafka consumer group it joins. Deployments that share a Kafka
-cluster set it per instance so their groups do not collide.
+const kafkaGroupPrefixFlagHelp = `
+_PREFIX_ - Prefix of the Kafka consumer groups that grouped event watches join.
+Deployments that share a Kafka cluster need distinct prefixes.
 `
 
 const grpcAuthnTrustedTokenIssuersFlagHelp = `
