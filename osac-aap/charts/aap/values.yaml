@@ -1,97 +1,89 @@
-# Base URL of an external AAP, used when aap.instance.enabled is false.
-controllerUrl: ""
-
 aap:
   instance:
-    enabled: true
-    name: "osac-aap"
     controller:
       disabled: false
-      # Sizing for the shared control plane. The controller object is a
-      # passthrough to the AutomationController CR: one hybrid task pod
-      # dispatches every job, processes every job's output events and runs
-      # every project git sync, so parallel runs serialize on it. Scale it
-      # with the number of concurrent runs you expect (3 task replicas
-      # carried 9 parallel install/suite cycles in the shared-cluster CI).
+      postgres_resource_requirements:
+        requests:
+          cpu: '2'
+          memory: 4Gi
       task_replicas: 3
       task_resource_requirements:
         requests:
-          cpu: "1"
+          cpu: '1'
           memory: 2Gi
       web_replicas: 4
       web_resource_requirements:
         requests:
           cpu: 500m
           memory: 1Gi
-      postgres_resource_requirements:
-        requests:
-          cpu: "2"
-          memory: 4Gi
     eda:
       disabled: true
+    enabled: true
     hub:
       disabled: true
+    imagePullPolicy: IfNotPresent
     lightspeed:
       disabled: true
+    name: osac-aap
     redisMode: standalone
     routeTlsTerminationMechanism: Edge
-    imagePullPolicy: IfNotPresent
-
+apiToken:
+  create: true
 bootstrap:
-  enabled: true
-  image: ghcr.io/osac-project/osac-aap:latest # PLACEHOLDER -- overwritten at release time by osac-build-and-publish.yaml
-  cliImage: quay.io/openshift/origin-cli:4.20.0
+  adminPasswordSecret:
+    key: password
+    name: ''
   backoffLimit: 15
+  cliImage: quay.io/openshift/origin-cli:4.20.0
+  enabled: true
+  image: ghcr.io/osac-project/osac-aap:latest
   readinessConsecutiveSuccesses: 3
-
 configAsCode:
-  manifestSecret: "config-as-code-manifest-ig"
-  secret: "config-as-code-ig"
-  # Short-lived CI runs set false: no recurring project-sync, config-as-code or
-  # publish-templates schedules.
-  schedulesEnabled: true
-  # Pre-created AAP credential the container groups launch job pods with, in
-  # this release's namespace (a vcluster run's API). Empty: AAP's own cluster.
-  jobCredential: ""
-  # Maximum number of add-on operator jobs allowed to run concurrently.
   addonOperatorMaxConcurrentJobs: 50
-  eeImage: ""
-  # Controller's own execution_environment.pull field (always / missing /
-  # never). Left empty by default (config-as-code-secret.yaml omits the env
-  # var, Ansible side falls back to "always", preserving today's behavior
-  # for the shipped mutable :latest default); e2e sets this to "missing"
-  # alongside its own eeImage override, since that image only exists in the
-  # node's local store and was never pushed to a real registry.
-  eeImagePull: ""
-  projectGitUri: ""
-  projectGitBranch: ""
-  remoteClusterKubeconfigSecretName: ""
-  remoteClusterKubeconfigSecretKey: kubeconfig
+  eeImage: ''
+  eeImagePull: ''
+  jobCredential: ''
   manifest:
     create: false
     data: {}
-serviceAccounts:
-  osacSa: "osac-sa"
-  templatePublisher: "template-publisher"
-
-apiToken:
-  create: true
-
+  manifestSecret: config-as-code-manifest-ig
+  projectGitBranch: ''
+  projectGitUri: ''
+  remoteClusterKubeconfigSecretKey: kubeconfig
+  remoteClusterKubeconfigSecretName: ''
+  schedulesEnabled: true
+  secret: config-as-code-ig
+controllerUrl: ''
+# ConfigMap holding the CA bundle that trusts the external AAP's HTTPS
+# certificate. Read only when the AAP instance is disabled: the external AAP
+# is reached over TLS, and its certificate comes from the shared CI CA.
+caBundleConfigMap: ca-bundle
+# Vcluster run coordinates, set per run by the E2E harness. Defaults are
+# empty: the chart renders without them, and the helpers gate every
+# vcluster-only section on a non-empty apiServerUrl.
+vcluster:
+  apiServerUrl: ''
+  tokenSecret:
+    name: ''
+    key: ''
 instanceGroups:
   clusterFulfillment:
-    enabled: false
     config: {}
+    enabled: false
     secret: {}
   networkFulfillment:
-    enabled: false
     config: {}
-    secret: {}
-  storageFulfillment:
     enabled: false
-    config: {}
     secret: {}
   publishTemplates:
-    enabled: false
     config:
-      OSAC_TEMPLATE_COLLECTIONS: ""
-      OSAC_FULFILLMENT_SERVICE_URI: ""
+      OSAC_FULFILLMENT_SERVICE_URI: ''
+      OSAC_TEMPLATE_COLLECTIONS: ''
+    enabled: false
+  storageFulfillment:
+    config: {}
+    enabled: false
+    secret: {}
+serviceAccounts:
+  osacSa: osac-sa
+  templatePublisher: template-publisher
