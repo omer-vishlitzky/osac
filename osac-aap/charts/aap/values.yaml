@@ -6,12 +6,12 @@ aap:
         requests:
           cpu: '2'
           memory: 4Gi
-      task_replicas: 3
+      task_replicas: 4
       task_resource_requirements:
         requests:
           cpu: '1'
           memory: 2Gi
-      web_replicas: 4
+      web_replicas: 6
       web_resource_requirements:
         requests:
           cpu: 500m
