@@ -1,5 +1,10 @@
 aap:
   instance:
+    api:
+      # The gateway api tier: every parallel run's config-as-code
+      # bootstrap requests its controller token through it, and a single
+      # replica saturates (token read timeouts at 15-parallel).
+      replicas: 3
     controller:
       disabled: false
       postgres_resource_requirements:

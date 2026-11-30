@@ -8,6 +8,10 @@ metadata:
     helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
     app.kubernetes.io/instance: {{ .Release.Name }}
 spec:
+  {{- with .Values.aap.instance.api.replicas }}
+  api:
+    replicas: {{ . }}
+  {{- end }}
   controller:
     disabled: {{ .Values.aap.instance.controller.disabled }}
     {{- with .Values.aap.instance.controller.task_replicas }}

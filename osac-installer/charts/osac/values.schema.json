@@ -1486,6 +1486,16 @@
                     "Never"
                   ],
                   "default": "IfNotPresent"
+                },
+                "api": {
+                  "type": "object",
+                  "properties": {
+                    "replicas": {
+                      "type": "integer",
+                      "description": "Gateway api tier replicas; every parallel run requests its controller token through it"
+                    }
+                  },
+                  "additionalProperties": false
                 }
               },
               "additionalProperties": false
