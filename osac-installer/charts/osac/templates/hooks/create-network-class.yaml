@@ -29,7 +29,7 @@ metadata:
     "helm.sh/hook-output-log-policy": hook-failed
 spec:
   backoffLimit: 5
-  activeDeadlineSeconds: 900
+  activeDeadlineSeconds: 1800
   template:
     metadata:
       labels:
@@ -37,12 +37,12 @@ spec:
       annotations:
         openshift.io/required-scc: restricted-v2
     spec:
+      # No hardcoded runAsUser/fsGroup: a vcluster synced to an OpenShift host
+      # gets SCC enforcement on the host side, and the pod-syncer rejects UIDs
+      # outside the host's allocated range. On real OpenShift the SCC mutates
+      # the UID; on kind the runtime assigns a non-root one.
       securityContext:
         runAsNonRoot: true
-        {{- if not (.Capabilities.APIVersions.Has "security.openshift.io/v1") }}
-        runAsUser: 1000
-        fsGroup: 1000
-        {{- end }}
       automountServiceAccountToken: false
       initContainers:
       {{- include "osac.waitForFulfillment" . | nindent 6 }}

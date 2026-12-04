@@ -72,10 +72,6 @@ spec:
     spec:
       securityContext:
         runAsNonRoot: true
-        {{- if not (.Capabilities.APIVersions.Has "security.openshift.io/v1") }}
-        runAsUser: 1000
-        fsGroup: 1000
-        {{- end }}
       restartPolicy: Never
       serviceAccountName: {{ include "osac.fullname" . }}-netris-ca-preflight
       containers:

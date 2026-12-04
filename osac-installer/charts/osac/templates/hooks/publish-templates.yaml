@@ -21,8 +21,6 @@ spec:
     spec:
       securityContext:
         runAsNonRoot: true
-        runAsUser: 1000
-        fsGroup: 1000
       initContainers:
       {{- include "osac.waitForFulfillment" . | nindent 6 }}
       containers:
