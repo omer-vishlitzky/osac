@@ -317,6 +317,13 @@ class VclusterRunTests(unittest.TestCase):
             "MOCK_VC_KUBECONFIG": str(self.vc_kubeconfig),
             "MOCK_HELM_RENDER": str(self.render_file),
         }
+        # The optional pass-through inputs overlay.sh adds to the printed
+        # command only when set: scrub them from the ambient environment
+        # (make exports AAP_LICENSE_FILE with its ?= default; a developer
+        # shell may export anything) so every test controls them explicitly
+        # through run_script(env=...).
+        for name in ("AAP_LICENSE_FILE", "VCLUSTER_EXTRA_VALUES"):
+            self.env.pop(name, None)
         self.write_command("kubectl", KUBECTL_STUB)
         self.write_command("helm", HELM_STUB)
         self.write_command("curl", CURL_STUB)
