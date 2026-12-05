@@ -931,10 +931,18 @@ jobs:
         if: inputs.kind == 'helm-unit'
         working-directory: osac-installer
         run: make kind-runtime-test
+      - name: Test vcluster run lifecycle and outer-cluster extraction
+        if: inputs.kind == 'helm-unit'
+        working-directory: osac-installer
+        run: make vcluster-runtime-test vcluster-outer-services-test vcluster-run-test
       - name: Build chart dependencies
         if: inputs.kind == 'helm-unit'
         working-directory: osac-installer
         run: helm dependency build charts/osac/
+      - name: Test vcluster chart rendering
+        if: inputs.kind == 'helm-unit'
+        working-directory: osac-installer
+        run: make vcluster-render-test
       - name: Test metering reader rendering
         if: inputs.kind == 'helm-unit'
         working-directory: osac-installer

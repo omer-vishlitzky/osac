@@ -23,8 +23,11 @@
 #
 # PROFILE=vcluster-ci (install-osac only) is vmaas-ci for a run inside a vcluster
 # on a shared outer cluster, in remote mode against that cluster. CLUSTER_DOMAIN
-# and CLUSTER_OCP_VERSION supply what a vcluster cannot report. osac-test-infra's
-# scripts/vcluster-run-setup.sh prepares the run and prints the install command.
+# and CLUSTER_OCP_VERSION supply what a vcluster cannot report. The installer
+# itself prepares the run: `make vcluster-up RUN=... SUITE=vmaas|bmaas|caas
+# REMOTE_KUBECONFIG=... CLUSTER_DOMAIN=...` creates the per-run vcluster and
+# the run's share of the outer cluster's shared services
+# (scripts/vcluster/vcluster-run.sh).
 #
 # Helm chart management (no parameters required):
 #   make helm-lint
@@ -262,6 +265,34 @@ $(error NS is required (namespace for remote workload access, e.g. NS=osac))
 endif
 ifeq ($(strip $(REMOTE_KUBECONFIG)),)
 $(error REMOTE_KUBECONFIG is required (workload cluster kubeconfig))
+endif
+endif
+
+# vcluster lifecycle goals. RUN is the run id: it becomes the vcluster name,
+# the prefix of every outer-cluster object the run creates, and global.instanceId
+# for the install, so it must be 1-12 lowercase letters and digits with no '-'
+# (generated names add prefixes to it and must stay within the 63-character DNS
+# label limit). REMOTE_KUBECONFIG and CLUSTER_DOMAIN are read from the exported
+# environment (REMOTE_KUBECONFIG is frozen verbatim above), never through Make
+# expansion into shell text, so a value carrying shell metacharacters cannot
+# execute; RUN reaches the checks the same way because make exports
+# command-line variables.
+VCLUSTER_RUN_GOALS := vcluster-up vcluster-down vcluster-publish-routes
+ifneq ($(filter $(VCLUSTER_RUN_GOALS),$(MAKECMDGOALS)),)
+ifndef RUN
+$(error RUN is required (vcluster run id: 1-12 lowercase letters and digits, no '-'))
+endif
+ifneq ($(shell printf '%s' "$$RUN" | grep -Eq '^[a-z0-9]{1,12}$$' && echo ok),ok)
+$(error RUN=$(RUN) is invalid: it must be 1-12 lowercase letters and digits, with no '-')
+endif
+ifeq ($(strip $(REMOTE_KUBECONFIG)),)
+$(error REMOTE_KUBECONFIG is required (the outer cluster's kubeconfig))
+endif
+ifneq ($(shell [ -r "$$REMOTE_KUBECONFIG" ] && echo ok),ok)
+$(error REMOTE_KUBECONFIG is not readable; check the path or its permissions and retry)
+endif
+ifndef CLUSTER_DOMAIN
+$(error CLUSTER_DOMAIN is required (the outer cluster's ingress domain; a vcluster cannot report it))
 endif
 endif
 
@@ -1257,6 +1288,59 @@ prepare-remote-cluster: validate-ns helm-infra-deps ## Prepare the remote VMaaS 
 
 .PHONY: uninstall
 uninstall: uninstall-osac uninstall-infra ## Full uninstall: osac + infra (PLATFORM= PROFILE= required)
+
+##@ vcluster
+
+# Per-run vcluster lifecycle on the shared outer OpenShift cluster. The goals
+# delegate to scripts/vcluster/ (the run setup, teardown and route publishing
+# live there); RUN, SUITE, REMOTE_KUBECONFIG, CLUSTER_DOMAIN, AAP_CONTROLLER_URL
+# and VCLUSTER_OUT_DIR reach the scripts through the environment, and the
+# parse-time gate above has already validated RUN, REMOTE_KUBECONFIG and
+# CLUSTER_DOMAIN. SUITE selects the per-suite values layer
+# (values/vcluster-ci/<suite>.yaml) the run installs and extracts with.
+VCLUSTER_RUN_SCRIPT := scripts/vcluster/vcluster-run.sh
+VCLUSTER_PUBLISH_ROUTES_SCRIPT := scripts/vcluster/publish-routes.sh
+
+.PHONY: vcluster-up
+vcluster-up: SUITE ?= vmaas
+vcluster-up: ## Create a run's vcluster and its outer-cluster share (RUN= SUITE= REMOTE_KUBECONFIG= CLUSTER_DOMAIN= required)
+	RUN="$(RUN)" SUITE="$(SUITE)" \
+	REMOTE_KUBECONFIG="$${REMOTE_KUBECONFIG}" CLUSTER_DOMAIN="$${CLUSTER_DOMAIN}" \
+	AAP_CONTROLLER_URL="$${AAP_CONTROLLER_URL:-}" VCLUSTER_OUT_DIR="$${VCLUSTER_OUT_DIR:-}" \
+	bash $(VCLUSTER_RUN_SCRIPT) up "$(RUN)"
+
+.PHONY: vcluster-down
+vcluster-down: ## Tear a run's vcluster and its outer-cluster share down (RUN= REMOTE_KUBECONFIG= CLUSTER_DOMAIN= required)
+	RUN="$(RUN)" \
+	REMOTE_KUBECONFIG="$${REMOTE_KUBECONFIG}" CLUSTER_DOMAIN="$${CLUSTER_DOMAIN}" \
+	VCLUSTER_OUT_DIR="$${VCLUSTER_OUT_DIR:-}" \
+	bash $(VCLUSTER_RUN_SCRIPT) down "$(RUN)"
+
+.PHONY: vcluster-publish-routes
+vcluster-publish-routes: SUITE ?= vmaas
+vcluster-publish-routes: ## Publish a run's routes on the outer cluster (RUN= SUITE= REMOTE_KUBECONFIG= CLUSTER_DOMAIN= required)
+	RUN="$(RUN)" SUITE="$(SUITE)" \
+	REMOTE_KUBECONFIG="$${REMOTE_KUBECONFIG}" CLUSTER_DOMAIN="$${CLUSTER_DOMAIN}" \
+	bash $(VCLUSTER_PUBLISH_ROUTES_SCRIPT) create "$(RUN)"
+
+.PHONY: vcluster-runtime-test
+vcluster-runtime-test: ## Check the vcluster runtime lifecycle with command stubs
+	python3 scripts/vcluster/test-vcluster-runtime.py
+
+.PHONY: vcluster-outer-services-test
+vcluster-outer-services-test: ## Check the outer-cluster service extraction with command stubs
+	python3 scripts/vcluster/test-outer-services.py
+
+.PHONY: vcluster-run-test
+vcluster-run-test: ## Check the vcluster run script contract with command stubs
+	python3 scripts/vcluster/test-vcluster-run.py
+
+.PHONY: vcluster-render-test
+vcluster-render-test: helm-osac-deps ## Check the vcluster-ci renders: remote KafkaUsers, remote Routes and suite layers
+	uv run --project .. python scripts/test-vcluster-render.py
+
+.PHONY: vcluster-test
+vcluster-test: vcluster-runtime-test vcluster-outer-services-test vcluster-run-test vcluster-render-test ## Run every vcluster check (stubs + renders)
 
 ##@ Entity: Test
 
