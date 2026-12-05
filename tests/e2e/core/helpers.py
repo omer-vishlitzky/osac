@@ -73,7 +73,14 @@ _WORKER_AGENT_DELAY = 10
 # measured ~27 min under that load (control plane 38 pods + AAP queue
 # serialization); the single-run budget of ~20 min timed out healthy
 # orders. 300 retries x 10s ~= 50 min.
-_WORKER_INSTALL_RETRIES = 300
+# 2026-12-05: widened again (600 x 10s ~= 100 min). Measured on the lab:
+# after the agent binds, the hosted control plane needs ~25 more minutes
+# to generate the NodePool config and the ignition token secret; until
+# then the assisted-service's steps carry a stale token, the ignition
+# server answers 511 "Token not found" and the install cannot start
+# (order-ssf4t: bind 13:43, valid token 14:09, service resync ~14:15).
+# The 50-min budget covered bind-to-install only without that lag.
+_WORKER_INSTALL_RETRIES = 600
 _WORKER_INSTALL_DELAY = 10
 _WORKER_AGGREGATE_RETRIES = 120
 _WORKER_AGGREGATE_DELAY = 10
