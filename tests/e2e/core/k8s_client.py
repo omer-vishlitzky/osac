@@ -28,6 +28,66 @@ _RESOURCE_NOT_FOUND_ALIASES = {
     "tenant": {"tenants", "tenants.osac.openshift.io"},
 }
 
+# The API groups of the resources OSAC's operator projects onto the cluster
+# it manages infrastructure on: the Agents, InfraEnvs and BareMetalHosts, the
+# HyperShift HostedClusters/NodePools/HostedControlPlanes, the hive
+# ClusterDeployments, the CAPI AgentClusters and the MCE hub objects. In a
+# split topology (OSAC inside a vcluster, MCE elsewhere) that cluster is the
+# one OSAC_VM_KUBECONFIG names; when the variable is unset it is this same
+# cluster and routing changes nothing. Every generic read consults this table
+# so no call site has to remember which cluster a resource lives on
+# (2026-12-05: one HostedCluster read through the hub client failed every
+# CaaS run with "the server doesn't have a resource type"). Resources that
+# exist on both clusters (secrets, namespaces...) never route: callers that
+# need their target-cluster copy use target_client() explicitly.
+_TARGET_API_GROUPS = frozenset({
+    "agent-install.openshift.io",
+    "addon.open-cluster-management.io",
+    "capi-provider.agent-install.openshift.io",
+    "cluster.open-cluster-management.io",
+    "cluster.x-k8s.io",
+    "extensions.hive.openshift.io",
+    "hive.openshift.io",
+    "hypershift.openshift.io",
+    "metal3.io",
+})
+
+# Bare plural spellings carry no group; the suite's spellings resolve here.
+_TARGET_RESOURCE_ALIASES = {
+    "agent": "agent-install.openshift.io",
+    "agents": "agent-install.openshift.io",
+    "infraenv": "agent-install.openshift.io",
+    "infraenvs": "agent-install.openshift.io",
+    "agentcluster": "capi-provider.agent-install.openshift.io",
+    "agentclusters": "capi-provider.agent-install.openshift.io",
+    "agentmachine": "capi-provider.agent-install.openshift.io",
+    "agentmachines": "capi-provider.agent-install.openshift.io",
+    "baremetalhost": "metal3.io",
+    "baremetalhosts": "metal3.io",
+    "bmh": "metal3.io",
+    "bmhs": "metal3.io",
+    "clusterdeployment": "hive.openshift.io",
+    "clusterdeployments": "hive.openshift.io",
+    "hostedcluster": "hypershift.openshift.io",
+    "hostedclusters": "hypershift.openshift.io",
+    "hostedcontrolplane": "hypershift.openshift.io",
+    "hostedcontrolplanes": "hypershift.openshift.io",
+    "nodepool": "hypershift.openshift.io",
+    "nodepools": "hypershift.openshift.io",
+}
+
+
+def _resource_api_group(resource: str) -> str:
+    """The API group a kubectl resource spelling belongs to, if it is one of
+    the target groups: a bare plural from the alias table, or any spelling
+    whose dotted suffix is a known group (agents, infraenvs.agent-install.openshift.io)."""
+    if resource in _TARGET_RESOURCE_ALIASES:
+        return _TARGET_RESOURCE_ALIASES[resource]
+    for group in _TARGET_API_GROUPS:
+        if resource.endswith(f".{group}"):
+            return group
+    return ""
+
 
 def _watch_lines(path: Path) -> list[str]:
     """The complete non-empty lines of a growing watch output file.
@@ -71,6 +131,15 @@ class K8sClient:
         it is this one."""
         return self._client_for("OSAC_VM_KUBECONFIG")
 
+    def _routed(self, resource: str) -> K8sClient:
+        """The client a resource belongs to: target-cluster API groups route
+        through target_client(), everything else stays on this client. The
+        generic resource methods call this, so a resource is always read from
+        the cluster that actually holds it."""
+        if _resource_api_group(resource) in _TARGET_API_GROUPS:
+            return self.target_client()
+        return self
+
     def base_args(self) -> list[str]:
         """The kubectl prefix (binary, kubeconfig, impersonation) for callers that run their own commands."""
         return self._base()
@@ -84,10 +153,10 @@ class K8sClient:
 
     def get_json(self, *, resource: str, name: str, namespace: str | None = None) -> dict[str, Any]:
         target_namespace = self.namespace if namespace is None else namespace
-        return json.loads(run(*self._base(), "get", resource, name, "-n", target_namespace, "-o", "json"))
+        return json.loads(run(*self._routed(resource)._base(), "get", resource, name, "-n", target_namespace, "-o", "json"))
 
     def list_json(self, *, resource: str, namespace: str | None = None) -> dict[str, Any]:
-        args = [*self._base(), "get", resource]
+        args = [*self._routed(resource)._base(), "get", resource]
         if namespace is not None:
             args.extend(["-n", namespace])
         args.extend(["-o", "json"])
@@ -95,7 +164,7 @@ class K8sClient:
 
     def list_json_all_namespaces(self, *, resource: str) -> dict[str, Any]:
         """List a resource across every namespace, for resources whose namespace is a setting."""
-        return json.loads(run(*self._base(), "get", resource, "-A", "-o", "json"))
+        return json.loads(run(*self._routed(resource)._base(), "get", resource, "-A", "-o", "json"))
 
     def get_operator_metrics(self) -> str:
         services = self.list_json(resource="services", namespace=self.namespace).get("items", [])
@@ -144,7 +213,7 @@ class K8sClient:
         )
 
     def get_jsonpath(self, *, resource: str, name: str, jsonpath: str) -> str:
-        return run(*self._base(), "get", resource, name, "-n", self.namespace, "-o", f"jsonpath={jsonpath}")
+        return run(*self._routed(resource)._base(), "get", resource, name, "-n", self.namespace, "-o", f"jsonpath={jsonpath}")
 
     @contextlib.contextmanager
     def watch_deletion_timestamp(self, *, resource: str, name: str) -> Iterator[Callable[[], str]]:
@@ -166,7 +235,7 @@ class K8sClient:
             err_path = Path(run_dir) / "watch.err"
             with out_path.open("w") as out, err_path.open("w") as err:
                 command = [
-                    *self._base(),
+                    *self._routed(resource)._base(),
                     "get",
                     resource,
                     name,
@@ -229,7 +298,7 @@ class K8sClient:
             err_path = Path(run_dir) / "watch.err"
             with out_path.open("w") as out, err_path.open("w") as err:
                 command = [
-                    *self._base(),
+                    *self._routed(resource)._base(),
                     "get",
                     resource,
                     name,
@@ -270,28 +339,28 @@ class K8sClient:
                         proc.wait(timeout=5)
 
     def get_by_label(self, *, resource: str, label: str, jsonpath: str) -> str:
-        return run(*self._base(), "get", resource, "-n", self.namespace, "-l", label, "-o", f"jsonpath={jsonpath}")
+        return run(*self._routed(resource)._base(), "get", resource, "-n", self.namespace, "-l", label, "-o", f"jsonpath={jsonpath}")
 
     def patch(self, *, resource: str, name: str, patch: str) -> tuple[str, int]:
-        return run_unchecked(*self._base(), "patch", resource, name, "-n", self.namespace, "--type=merge", "-p", patch)
+        return run_unchecked(*self._routed(resource)._base(), "patch", resource, name, "-n", self.namespace, "--type=merge", "-p", patch)
 
     def apply(self, *, manifest: str) -> None:
         args: list[str] = [*self._base(), "apply", "-f", "-"]
         subprocess.run(args, input=manifest, capture_output=True, text=True, check=True)
 
     def delete(self, *, resource: str, name: str, wait: bool = True) -> None:
-        args = [*self._base(), "delete", resource, name, "-n", self.namespace]
+        args = [*self._routed(resource)._base(), "delete", resource, name, "-n", self.namespace]
         if not wait:
             args.append("--wait=false")
         run(*args, timeout=600)
 
     def is_present(self, *, resource: str, name: str) -> bool:
-        _, rc = run_unchecked(*self._base(), "get", resource, name, "-n", self.namespace)
+        _, rc = run_unchecked(*self._routed(resource)._base(), "get", resource, name, "-n", self.namespace)
         return rc == 0
 
     def is_absent(self, *, resource: str, name: str) -> bool:
         args = ("get", resource, name, "-n", self.namespace)
-        output, rc = run_unchecked(*self._base(), *args)
+        output, rc = run_unchecked(*self._routed(resource)._base(), *args)
         if rc == 0:
             return False
         if self._is_not_found(output=output, resource=resource, name=name):
@@ -313,11 +382,11 @@ class K8sClient:
     def is_absent_by_label(self, *, resource: str, label: str) -> bool:
         """True only when a successful list matches nothing. A kubectl failure raises, so it is never read as gone."""
         jsonpath = "jsonpath={.items[*].metadata.name}"
-        output: str = run(*self._base(), "get", resource, "-n", self.namespace, "-l", label, "-o", jsonpath)
+        output: str = run(*self._routed(resource)._base(), "get", resource, "-n", self.namespace, "-l", label, "-o", jsonpath)
         return not output.strip()
 
     def count_by_label_all_namespaces(self, *, resource: str, label: str) -> int:
-        output: str = run(*self._base(), "get", resource, "-A", "-l", label, "--no-headers")
+        output: str = run(*self._routed(resource)._base(), "get", resource, "-A", "-l", label, "--no-headers")
         if not output:
             return 0
         return len(output.strip().splitlines())
@@ -391,7 +460,7 @@ class K8sClient:
 
         Networking CRs report readiness only through this condition.
         """
-        output, rc = self._get(
+        output, rc = self._routed(resource)._get(
             "get",
             resource,
             name,
@@ -418,7 +487,7 @@ class K8sClient:
         carry the captured output instead of a second read.
         """
         args = ("get", resource, name, "-n", self.namespace, "-o", "json")
-        output, rc = self._get(*args, checked=False)
+        output, rc = self._routed(resource)._get(*args, checked=False)
         if rc == 0:
             return json.loads(output)
         if self._is_not_found(output=output, resource=resource, name=name):

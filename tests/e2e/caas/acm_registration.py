@@ -111,10 +111,9 @@ def assert_acm_registration(
 ) -> None:
     """Check regular-cluster absence or opted-in AI MaaS Joined/Available state."""
     # The ACM objects (AddOnDeploymentConfig, the addon-agent Deployments,
-    # the ManagedCluster) live on the outer cluster; only the HostedCluster
-    # is synced into the hub. Same routing as the session fixture's check.
-    outer = k8s.target_client()
-    assert_auto_import_disabled(k8s=outer)
+    # the ManagedCluster) and the HostedCluster all live on the cluster MCE
+    # runs on; K8sClient routes every one of these resources there.
+    assert_auto_import_disabled(k8s=k8s)
     expect_registered = cluster_template == "ocp-4-20-ai-maas"
     hosted_cluster = k8s.get_json(
         resource="hostedclusters.hypershift.openshift.io", name=hosted_cluster_name, namespace=hosted_cluster_ns
@@ -129,7 +128,7 @@ def assert_acm_registration(
     def observe_absence() -> int:
         """Fail as soon as the ManagedCluster exists; count observations otherwise."""
         nonlocal observations
-        if not outer.is_absent(resource=_MANAGED_CLUSTER, name=hosted_cluster_name):
+        if not k8s.is_absent(resource=_MANAGED_CLUSTER, name=hosted_cluster_name):
             raise E2EFailure(
                 Kind.ASSERTION,
                 f"ManagedCluster {hosted_cluster_name} exists for an ACM-disabled CaaS template",

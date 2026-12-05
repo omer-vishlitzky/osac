@@ -195,3 +195,79 @@ def test_get_storage_class_for_tier_fallback_uses_target_tenant(
         "-o",
         "json",
     ) in calls
+
+
+def test_target_resources_route_to_the_vm_kubeconfig(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, ...]] = []
+
+    def fake_run(*args: str, **_kwargs: object) -> str:
+        calls.append(args)
+        return json.dumps({"metadata": {"name": "order"}})
+
+    monkeypatch.setattr(k8s_client, "run", fake_run)
+    monkeypatch.setenv("OSAC_VM_KUBECONFIG", "/tmp/vm-kubeconfig")
+
+    client = K8sClient(namespace="osac", kubeconfig="/tmp/hub-kubeconfig")
+
+    # Fully qualified, bare plural and short alias spellings all route.
+    for resource in (
+        "hostedclusters.hypershift.openshift.io",
+        "hostedcluster",
+        "infraenvs.agent-install.openshift.io",
+        "agents",
+        "managedclusters.cluster.open-cluster-management.io",
+    ):
+        client.get_json(resource=resource, name="order", namespace="osac-order")
+
+    assert calls, "expected routed reads"
+    for call in calls:
+        assert call[:3] == ("kubectl", "--kubeconfig", "/tmp/vm-kubeconfig")
+
+
+def test_local_resources_stay_on_the_client_cluster(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, ...]] = []
+
+    def fake_run(*args: str, **_kwargs: object) -> str:
+        calls.append(args)
+        return json.dumps({"metadata": {"name": "order"}})
+
+    monkeypatch.setattr(k8s_client, "run", fake_run)
+    monkeypatch.setenv("OSAC_VM_KUBECONFIG", "/tmp/vm-kubeconfig")
+
+    client = K8sClient(namespace="osac", kubeconfig="/tmp/hub-kubeconfig")
+
+    for resource in ("clusterorders.osac.openshift.io", "secret", "namespace", "pods"):
+        client.get_json(resource=resource, name="order", namespace="osac")
+
+    assert calls, "expected local reads"
+    for call in calls:
+        assert call[:3] == ("kubectl", "--kubeconfig", "/tmp/hub-kubeconfig")
+
+
+def test_routing_is_inert_without_the_vm_kubeconfig(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, ...]] = []
+
+    def fake_run(*args: str, **_kwargs: object) -> str:
+        calls.append(args)
+        return json.dumps({"metadata": {"name": "order"}})
+
+    monkeypatch.setattr(k8s_client, "run", fake_run)
+    monkeypatch.delenv("OSAC_VM_KUBECONFIG", raising=False)
+
+    client = K8sClient(namespace="osac")
+    client.get_json(resource="hostedclusters.hypershift.openshift.io", name="order", namespace="osac-order")
+
+    assert calls == [
+        (
+            "kubectl",
+            "--as",
+            "system:admin",
+            "get",
+            "hostedclusters.hypershift.openshift.io",
+            "order",
+            "-n",
+            "osac-order",
+            "-o",
+            "json",
+        )
+    ]

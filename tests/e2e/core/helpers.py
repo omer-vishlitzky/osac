@@ -843,11 +843,7 @@ def wait_for_cluster_ready(*, k8s: K8sClient, name: str) -> None:
 
 def cluster_order_agents(*, k8s: K8sClient, co_name: str, namespace: str) -> list[dict[str, Any]]:
     """Find this ClusterOrder's Agents, bound or not, from the InfraEnv label Assisted sets."""
-    items = (
-        k8s.target_client()
-        .list_json(resource="agents.agent-install.openshift.io", namespace=namespace)
-        .get("items", [])
-    )
+    items = k8s.list_json(resource="agents.agent-install.openshift.io", namespace=namespace).get("items", [])
     return [
         agent
         for agent in items
@@ -1180,9 +1176,7 @@ def wait_for_hosted_cluster_kubeconfig(
     hcp_namespace = f"{hosted_cluster_namespace}-{hosted_cluster_name}"
 
     def _get_kubeconfig() -> bytes:
-        hcp = k8s.target_client().get_json(
-            resource="hostedcontrolplane", name=hosted_cluster_name, namespace=hcp_namespace
-        )
+        hcp = k8s.get_json(resource="hostedcontrolplane", name=hosted_cluster_name, namespace=hcp_namespace)
         kubeconfig_ref = hcp.get("status", {}).get("kubeConfig", {})
         secret_name = kubeconfig_ref.get("name", "")
         secret_key = kubeconfig_ref.get("key", "")
@@ -1424,9 +1418,8 @@ def wait_for_hosted_cluster_version_health(*, k8s: K8sClient, name: str, namespa
     logger.info("CaaS phase: waiting for control plane version health")
 
     def _check() -> bool:
-        target = k8s.target_client()
-        hosted_cluster = target.get_json(resource="hostedcluster", name=name, namespace=namespace)
-        hosted_control_plane = target.get_json(
+        hosted_cluster = k8s.get_json(resource="hostedcluster", name=name, namespace=namespace)
+        hosted_control_plane = k8s.get_json(
             resource="hostedcontrolplane", name=name, namespace=control_plane_namespace
         )
         observed.clear()

@@ -139,7 +139,7 @@ def _wait_for_cluster_and_infraenv_deletion(
 
     def _infraenv_absent_with_snapshot() -> bool:
         on_poll()
-        return k8s.target_client().is_absent(resource="infraenv.agent-install.openshift.io", name=infra_env_name)
+        return k8s.is_absent(resource="infraenv.agent-install.openshift.io", name=infra_env_name)
 
     try:
         poll_until(
@@ -266,11 +266,7 @@ def _assert_guest_workers_ready(
     expected_workers: int,
 ) -> None:
     def _get_node_pool() -> dict[str, Any] | None:
-        node_pools = (
-            k8s.target_client()
-            .list_json(resource="nodepools.hypershift.openshift.io", namespace=hosted_cluster_ns)
-            .get("items", [])
-        )
+        node_pools = k8s.list_json(resource="nodepools.hypershift.openshift.io", namespace=hosted_cluster_ns).get("items", [])
         return next(
             (
                 item
@@ -506,7 +502,7 @@ def assert_cluster_available(
         # The operator materializes the registered Secret's public key into the
         # InfraEnv at creation; the CR is the only deployed place key bytes
         # appear, and it must match the key the suite registered.
-        infra_env = k8s.target_client().get_json(resource="infraenvs.agent-install.openshift.io", name=infra_env_name)
+        infra_env = k8s.get_json(resource="infraenvs.agent-install.openshift.io", name=infra_env_name)
         assert infra_env["spec"]["sshAuthorizedKey"] == expected_ssh_key, (
             "InfraEnv must carry the resolved registered SSH public key"
         )
@@ -928,11 +924,7 @@ def _assert_installed_agents_by_node_set(
 ) -> dict[str, list[dict[str, Any]]]:
     def _get_agents_by_node_set() -> dict[str, list[dict[str, Any]]]:
         agents: dict[str, list[dict[str, Any]]] = {}
-        items = (
-            k8s.target_client()
-            .list_json(resource="agents.agent-install.openshift.io", namespace=k8s.namespace)
-            .get("items", [])
-        )
+        items = k8s.list_json(resource="agents.agent-install.openshift.io", namespace=k8s.namespace).get("items", [])
         for item in items:
             labels = item.get("metadata", {}).get("labels", {})
             if labels.get("osac.openshift.io/clusterorder") != co_name:
@@ -975,11 +967,7 @@ def _assert_isolated_node_pools(
     old_label = "osac.openshift.io/resource_class"
 
     def _get_node_pools() -> dict[str, dict[str, Any]]:
-        items = (
-            k8s.target_client()
-            .list_json(resource="nodepools.hypershift.openshift.io", namespace=hosted_cluster_ns)
-            .get("items", [])
-        )
+        items = k8s.list_json(resource="nodepools.hypershift.openshift.io", namespace=hosted_cluster_ns).get("items", [])
         return {
             item.get("metadata", {}).get("labels", {}).get(node_set_label, ""): item
             for item in items
