@@ -41,7 +41,7 @@ spec:
             # aap.aap.instance.enabled=false: an external AAP, reached at aap.controllerUrl.
             AAP_URL="{{ if .Values.aap.aap.instance.enabled }}http://{{ .Values.aap.aap.instance.name }}{{ else }}{{ .Values.aap.controllerUrl }}{{ end }}"
 
-            TEMPLATE_NAME="{{ .Values.operator.aap.templatePrefix | default "osac" }}-publish-templates"
+            TEMPLATE_NAME="{{ .Values.operator.aap.templatePrefix | default .Values.global.instanceId | default "osac" }}-publish-templates"
             echo "Looking up ${TEMPLATE_NAME} job template..."
             JT_RESPONSE=$(curl -sf -H "Authorization: Bearer ${AAP_TOKEN}" \
               "${AAP_URL}/api/controller/v2/job_templates/?name=${TEMPLATE_NAME}")
@@ -99,7 +99,7 @@ spec:
         - name: HOME
           value: /tmp
         - name: OSAC_AAP_TEMPLATE_PREFIX
-          value: {{ .Values.operator.aap.templatePrefix | default "osac" | quote }}
+          value: {{ .Values.operator.aap.templatePrefix | default .Values.global.instanceId | default "osac" | quote }}
         - name: CURL_CA_BUNDLE
           value: /etc/ca-bundle/bundle.pem
         volumeMounts:

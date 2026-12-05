@@ -1,0 +1,10 @@
+# VMaaS suite layer for a vcluster run. The extraction render and the install
+# apply it on top of values/vmaas-ci/instance.yaml and
+# values/vcluster-ci/instance.yaml (see scripts/vcluster/ and the Makefile's
+# vcluster targets). It carries only the suite's service toggles; everything
+# named after the run (instanceId, credentials, AAP URLs) lives in the
+# per-run overlay the run setup writes.
+global:
+  services:
+    vmaas:
+      enabled: true

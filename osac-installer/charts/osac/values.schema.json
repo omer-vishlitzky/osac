@@ -288,6 +288,18 @@
           "description": "Kafka broker replica count (drives topic replication factor)",
           "default": 3,
           "minimum": 1
+        },
+        "remoteUsers": {
+          "type": "object",
+          "description": "Render this instance's Strimzi KafkaUsers for a Kafka outside the cluster OSAC runs in (vcluster runs on a shared outer cluster)",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Render the KafkaUsers with global.instanceId-prefixed names and ACLs for application on the outer cluster; requires kafka.enabled=false and global.instanceId",
+              "default": false
+            }
+          },
+          "additionalProperties": false
         }
       },
       "additionalProperties": false
@@ -453,8 +465,8 @@
             },
             "templatePrefix": {
               "type": "string",
-              "description": "Prefix for AAP job templates",
-              "default": "osac"
+              "description": "Prefix for AAP job templates (empty keeps osac, or global.instanceId when set)",
+              "default": ""
             },
             "tokenSecret": {
               "type": "object",
@@ -474,8 +486,7 @@
             },
             "organization": {
               "type": "string",
-              "minLength": 1,
-              "description": "AAP organization the operator's job labels are created in (default osac)."
+              "description": "AAP organization the operator's job labels are created in (empty keeps osac, or global.instanceId when set)."
             }
           },
           "additionalProperties": false
@@ -882,13 +893,37 @@
         },
         "variant": {
           "type": "string",
-          "description": "Deployment variant: openshift renders Routes, kind TLSRoutes, vcluster neither (the run setup publishes the routes)",
+          "description": "Deployment variant: openshift renders Routes, kind TLSRoutes, vcluster neither in-cluster (remoteRoutes renders them for the outer cluster instead)",
           "enum": [
             "openshift",
             "kind",
             "vcluster"
           ],
           "default": "openshift"
+        },
+        "remoteRoutes": {
+          "type": "object",
+          "description": "vcluster runs: render the component Routes for application on the outer cluster (variant vcluster)",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Render the Routes into remoteRoutes.namespace, pointing at the vcluster syncer's service names; requires service.variant=vcluster and global.instanceId",
+              "default": false
+            },
+            "namespace": {
+              "type": "string",
+              "description": "Outer-cluster namespace the rendered Routes land in (the run's vcluster host namespace, vc-<instanceId>)",
+              "default": ""
+            }
+          },
+          "allOf": [{
+            "if": {"properties": {"enabled": {"const": true}}, "required": ["enabled"]},
+            "then": {
+              "required": ["namespace"],
+              "properties": {"namespace": {"minLength": 1}}
+            }
+          }],
+          "additionalProperties": false
         },
         "images": {
           "type": "object",

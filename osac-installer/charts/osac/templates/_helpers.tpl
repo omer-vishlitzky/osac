@@ -81,11 +81,25 @@ identity changes across upgrades and reinstall attempts.
 
 {{/*
 True when this release should create a Strimzi KafkaUser for the fulfillment
-service. That is only when the in-cluster Kafka named by kafka.clusterName is
-enabled. An external cluster requires kafka.enabled=false and is configured
-through service.kafka.connection.
+service. That is when the in-cluster Kafka named by kafka.clusterName is
+enabled, or when kafka.remoteUsers.enabled renders the users for a Kafka
+outside the cluster OSAC runs in (a vcluster run on a shared outer cluster).
+An external cluster without remoteUsers requires kafka.enabled=false and is
+configured through service.kafka.connection.
 */}}
 {{- define "osac.provisionFulfillmentKafkaUser" -}}
+{{- if and (or .Values.kafka.enabled .Values.kafka.remoteUsers.enabled) .Values.service.enabled }}
+true
+{{- end }}
+{{- end }}
+
+{{/*
+True when this release should copy the fulfillment KafkaUser's Strimzi secret
+into the release namespace. In-cluster only: a remoteUsers render targets the
+outer cluster, whose secrets the run setup copies instead (the extraction
+render must produce no Job).
+*/}}
+{{- define "osac.copyFulfillmentKafkaSecret" -}}
 {{- if and .Values.kafka.enabled .Values.service.enabled }}
 true
 {{- end }}
@@ -93,10 +107,12 @@ true
 
 {{/*
 Name of the Strimzi KafkaUser (and of the Secret it creates in the Kafka
-namespace) used by the fulfillment service.
+namespace) used by the fulfillment service. global.instanceId prefixes it so
+runs sharing one Kafka keep their users and ACL secrets apart; without one
+the name stays fulfillment-service (existing clusters unchanged).
 */}}
 {{- define "osac.fulfillmentKafkaUserName" -}}
-fulfillment-service
+{{- with .Values.global.instanceId }}{{ . }}-{{ end }}fulfillment-service
 {{- end }}
 
 {{/*

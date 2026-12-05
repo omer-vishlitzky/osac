@@ -5,6 +5,10 @@ name as the user in the Kafka cluster namespace. ACLs grant produce and consume
 access to event topics under global.eventTopicPrefix (default osac.events.) and osac.system.* consumer groups used by the
 fulfillment service. The publisher creates the event topics and verifies the
 retention of the topics it finds, which Kafka guards with DescribeConfigs.
+With kafka.remoteUsers.enabled (a vcluster run on a shared outer cluster) the
+same user renders for the outer cluster's Kafka: global.instanceId prefixes
+its name and every ACL prefix, so concurrent runs stay apart. No copy-secret
+Job renders in that mode; the run setup copies the Strimzi secret instead.
 */}}
 apiVersion: kafka.strimzi.io/v1
 kind: KafkaUser

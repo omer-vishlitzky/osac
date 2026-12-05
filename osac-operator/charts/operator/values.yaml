@@ -28,8 +28,11 @@ aap:
   token: ""
   insecureSkipVerify: "true"
   statusPollInterval: "30s"
-  templatePrefix: "osac"
-  organization: "osac"
+  # Both empty keep "osac" (the manager binary's own default), or
+  # global.instanceId when one is set: runs sharing one AAP get their own
+  # job-template prefix and organization.
+  templatePrefix: ""
+  organization: ""
 
 stall:
   preparingInfrastructureThreshold: "15m"

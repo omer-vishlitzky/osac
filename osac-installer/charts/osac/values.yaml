@@ -138,6 +138,13 @@ kafka:
   clusterName: osac-kafka
   clusterNamespace: osac-kafka
   replicas: 3
+  # Render this instance's Strimzi KafkaUsers for a Kafka cluster outside the
+  # one OSAC runs in (a vcluster run on a shared outer cluster): the users are
+  # applied to kafka.clusterNamespace of that outer cluster and never create
+  # the in-cluster copy-secret Job. Requires kafka.enabled=false and
+  # global.instanceId (the run id that prefixes every user name and ACL).
+  remoteUsers:
+    enabled: false
 
 # --- Operator CRDs ---
 operatorCrds:
@@ -163,7 +170,9 @@ operator:
     token: ""
     insecureSkipVerify: "true"
     statusPollInterval: "30s"
-    templatePrefix: "osac"
+    # Empty keeps "osac", or global.instanceId when one is set (runs sharing
+    # one AAP get their own job-template prefix).
+    templatePrefix: ""
   ignition:
     trustIngressCA: false
   stall:
@@ -209,6 +218,15 @@ operator:
 service:
   enabled: true
   variant: openshift
+  # vcluster runs only: render the component Routes for application on the
+  # outer cluster instead of dropping them (variant vcluster). The routes land
+  # in remoteRoutes.namespace (the run's vcluster host namespace, vc-<run>),
+  # point at the syncer-suffixed services there and carry the instance label,
+  # so the extraction render produces exactly what `oc apply` needs. Requires
+  # global.instanceId; the in-vcluster install keeps it disabled (default).
+  remoteRoutes:
+    enabled: false
+    namespace: ""
   controller:
     # Enable full synchronization in fulfillment controllers.
     sync: true
