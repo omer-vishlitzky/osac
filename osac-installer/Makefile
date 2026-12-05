@@ -13,6 +13,10 @@
 #   make install-osac    PLATFORM=kind|openshift  PROFILE=dev|dev-full|vmaas-ci|bmaas-ci|bmaas-netbox-ci|caas-ci|full-ci|vcluster-ci  NS=osac
 #   make uninstall-osac  PLATFORM=kind|openshift  PROFILE=dev|dev-full|vmaas-ci|bmaas-ci|bmaas-netbox-ci|caas-ci|full-ci|vcluster-ci  NS=osac
 #   make uninstall-infra PLATFORM=kind|openshift  PROFILE=dev|dev-full|vmaas-ci|bmaas-ci|bmaas-netbox-ci|caas-ci|full-ci  NS=osac
+#   make install-outer   PLATFORM=openshift PROFILE=full-ci NS=osac   (once per outer cluster)
+#   make vcluster-up     RUN= SUITE=vmaas|bmaas|caas REMOTE_KUBECONFIG= CLUSTER_DOMAIN=
+#   make vcluster-publish-routes RUN= SUITE= REMOTE_KUBECONFIG= CLUSTER_DOMAIN=
+#   make vcluster-down   RUN= REMOTE_KUBECONFIG= CLUSTER_DOMAIN=
 #   make test            PLATFORM=kind|openshift  PROFILE=dev|dev-full|vmaas-ci|bmaas-ci|bmaas-netbox-ci|caas-ci|full-ci  NS=osac  SUITE=all|fulfillment|compute-storage|operator|bmf|caas
 #
 # PROFILE=dev-full (kind only) is a superset of dev: it runs the same chart-based
@@ -293,6 +297,20 @@ $(error REMOTE_KUBECONFIG is not readable; check the path or its permissions and
 endif
 ifndef CLUSTER_DOMAIN
 $(error CLUSTER_DOMAIN is required (the outer cluster's ingress domain; a vcluster cannot report it))
+endif
+endif
+
+# install-outer prepares the long-lived outer cluster: the full-ci
+# infrastructure plus the shared AAP instance. full-ci is the only profile
+# covering everything the vcluster suites reach (metal3, MCE, CNV, Keycloak,
+# Kafka, bundled PostgreSQL/OpenBao, the AAP operator); anything weaker
+# leaves the outer cluster without a component a run will need mid-suite.
+ifneq ($(filter install-outer,$(MAKECMDGOALS)),)
+ifneq ($(PLATFORM),openshift)
+$(error install-outer requires PLATFORM=openshift)
+endif
+ifneq ($(PROFILE),full-ci)
+$(error install-outer requires PROFILE=full-ci (the only profile covering metal3, MCE, CNV, Keycloak, Kafka and the AAP operator together))
 endif
 endif
 
@@ -1290,6 +1308,23 @@ prepare-remote-cluster: validate-ns helm-infra-deps ## Prepare the remote VMaaS 
 uninstall: uninstall-osac uninstall-infra ## Full uninstall: osac + infra (PLATFORM= PROFILE= required)
 
 ##@ vcluster
+
+# The long-lived outer cluster a CI machine runs once: the full-ci
+# infrastructure (install-infra) plus the shared AAP instance. The AAP
+# instance is the one shared component install-infra does not create (it
+# deploys the operator only), and every vcluster run's config-as-code and
+# provisioning jobs launch through it, so the outer prep deploys the osac-aap
+# component chart with its bootstrap and API-token hooks: release osac-aap in
+# the NS the runs expect, creating the osac-aap route and the
+# osac-aap-api-token secret the run scripts read. Run once per cluster;
+# `make vcluster-up` layers the per-run vclusters on top.
+OUTER_AAP_CHART := ../osac-aap/charts/aap
+
+.PHONY: install-outer
+install-outer: install-infra ## Prepare the long-lived outer cluster for vcluster runs (PLATFORM=openshift PROFILE=full-ci NS= required)
+	helm upgrade --install osac-aap $(OUTER_AAP_CHART) \
+		--namespace $(NS) --create-namespace \
+		$(INSTALL_HELM_TARGET) --wait --wait-for-jobs --timeout 60m
 
 # Per-run vcluster lifecycle on the shared outer OpenShift cluster. The goals
 # delegate to scripts/vcluster/ (the run setup, teardown and route publishing
