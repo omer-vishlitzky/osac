@@ -5,6 +5,7 @@ import { Page, SkipToContent } from '@patternfly/react-core';
 import { ServiceTier } from '@osac/types';
 import BareMetalCatalogLaunchPage from '@osac/ui-components/components/BareMetalInstance/CreateWizard/BareMetalCatalogLaunchPage';
 import BareMetalInstanceCatalogItemDetailPage from '@osac/ui-components/components/BareMetalInstanceCatalogItem/Details/BareMetalInstanceCatalogItemDetailPage';
+import { BillingPage } from '@osac/ui-components/components/Billing/BillingPage';
 import { CatalogItemCreatePage } from '@osac/ui-components/components/CatalogItem/CatalogItemCreatePage';
 import CatalogItemEditPage from '@osac/ui-components/components/CatalogItem/CatalogItemEditPage';
 import ClusterCatalogLaunchPage from '@osac/ui-components/components/Cluster/CreateWizard/ClusterCatalogLaunchPage';
@@ -211,6 +212,14 @@ export const AppShell = ({ logout }: { logout: () => Promise<void> }) => {
           element={
             <ShellRoute>
               <TenantRoutes />
+            </ShellRoute>
+          }
+        />
+        <Route
+          path="/admin/billing"
+          element={
+            <ShellRoute>
+              <BillingPage />
             </ShellRoute>
           }
         />
