@@ -41,16 +41,21 @@ file and they are applied during `make install-osac`.
 | `DNS_CLASS` | `dns.route53.dns` | DNS backend driver role (see [DNS Backend](dns-backend.md)) |
 | `DNS_ZONE` | `EXTERNAL_ACCESS_BASE_DOMAIN` | DNS zone for record management |
 | `CI_GUEST_INGRESS_IP_RANGE` | — | Provider-reserved IPv4 range (`first-last`) for guest ingress VIPs. Required by the CI CaaS template (`osac.templates.ocp_ci_small`): each ClusterOrder claims one address from the range for its `*.apps` record. Guest cluster provisioning fails loudly when it is missing |
+| `DNS_SERVER` | — | Optional IPv4 address, IPv6 address or host name of the DNS server that the readiness waits query directly (unsigned, UDP port 53). When it is omitted, the waits use the execution environment's resolver, or the zone's authoritative nameserver if `EXTERNAL_ACCESS_DNS_WAIT_USE_AUTHORITATIVE` is `true` |
+| `DNS_RFC2136_*` | — | Server and TSIG key settings for the `dns.rfc2136.dns` backend (see [DNS Backend](dns-backend.md#rfc-2136-configuration)) |
 
 ## Secret Variables
 
 Values must be **plaintext** — the script base64-encodes them when patching the
-Kubernetes Secret. Do not pre-encode them.
+Kubernetes Secret. Do not pre-encode them. The TSIG secret is already a base64
+string: paste the `secret` value from `tsig-keygen` or the server's key file
+unchanged, and the script encodes that string once more for Kubernetes.
 
 | Variable | Description |
 |----------|-------------|
 | `AWS_ACCESS_KEY_ID` | AWS credentials for Route53 DNS |
 | `AWS_SECRET_ACCESS_KEY` | AWS credentials for Route53 DNS |
+| `DNS_RFC2136_KEY_SECRET` | TSIG secret for the `dns.rfc2136.dns` backend (see [DNS Backend](dns-backend.md)) |
 
 Network manager credentials go in `aap.instanceGroups.networkFulfillment.secret`
 (Secret `network-fulfillment-ig`).
