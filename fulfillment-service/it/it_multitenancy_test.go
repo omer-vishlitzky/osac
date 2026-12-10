@@ -93,8 +93,11 @@ var _ = Describe("Multitenancy basic tenant isolation", Ordered, Label("multiten
 		})
 
 		Describe("cluster resources", func() {
-			var tenantClusterMapping map[string][]string
-			var clusterBMIT string
+			var (
+				tenantClusterMapping map[string][]string
+				clusterBMIT          string
+				tenantNetworks       map[string]resourceNetworkFixture
+			)
 
 			BeforeAll(func(ctx context.Context) {
 				// Create map to track which clusters belong to which tenants
@@ -154,6 +157,13 @@ var _ = Describe("Multitenancy basic tenant isolation", Ordered, Label("multiten
 					// Cluster creates use the tenant's default networking.
 					ensureTenantDefaultNetworkingFixture(ctx, tenant, "")
 				}
+				networkClassID := createNetworkClassFixture(ctx)
+				tenantNetworks = make(map[string]resourceNetworkFixture)
+				for _, tenant := range ServiceAccountTenants {
+					if _, exists := tenantNetworks[tenant]; !exists {
+						tenantNetworks[tenant] = createNetworkInClassFixture(ctx, tenant, "", networkClassID)
+					}
+				}
 
 				// Create cluster template for testing
 				templateId := newTemplateID("sa_isolation_template")
@@ -188,8 +198,9 @@ var _ = Describe("Multitenancy basic tenant isolation", Ordered, Label("multiten
 								Name: fmt.Sprintf("test-cluster-%s", uuid.New()[24:32]),
 							}.Build(),
 							Spec: publicv1.ClusterSpec_builder{
-								Template: publicv1.ClusterTemplateReference_builder{Id: templateId}.Build(),
-								NodeSets: testClusterNodeSets(clusterBMIT, 3),
+								Template:          publicv1.ClusterTemplateReference_builder{Id: templateId, Tenant: "shared"}.Build(),
+								NetworkAttachment: tenantNetworks[tenant].clusterAttachment(),
+								NodeSets:          testClusterNodeSets(clusterBMIT, 3),
 							}.Build(),
 						}.Build(),
 					}.Build())
@@ -362,6 +373,7 @@ var _ = Describe("Multitenancy basic tenant isolation", Ordered, Label("multiten
 				tenantClusterMapping map[string][]string
 				clusterTenantMapping map[string][]string
 				clusterBMIT          string
+				tenantNetworks       map[string]resourceNetworkFixture
 			)
 
 			BeforeAll(func(ctx context.Context) {
@@ -394,6 +406,11 @@ var _ = Describe("Multitenancy basic tenant isolation", Ordered, Label("multiten
 					Expect(err).ToNot(HaveOccurred())
 					// Cluster creates use the tenant's default networking.
 					ensureTenantDefaultNetworkingFixture(ctx, tenant, "")
+				}
+				networkClassID := createNetworkClassFixture(ctx)
+				tenantNetworks = make(map[string]resourceNetworkFixture, len(uniqueTenants))
+				for tenant := range uniqueTenants {
+					tenantNetworks[tenant] = createNetworkInClassFixture(ctx, tenant, "", networkClassID)
 				}
 
 				// Create a bare metal instance type for testing
@@ -465,8 +482,9 @@ var _ = Describe("Multitenancy basic tenant isolation", Ordered, Label("multiten
 								Name: fmt.Sprintf("test-cluster-%s", uuid.New()[24:32]),
 							}.Build(),
 							Spec: publicv1.ClusterSpec_builder{
-								Template: publicv1.ClusterTemplateReference_builder{Id: templateId}.Build(),
-								NodeSets: testClusterNodeSets(clusterBMIT, 3),
+								Template:          publicv1.ClusterTemplateReference_builder{Id: templateId, Tenant: "shared"}.Build(),
+								NetworkAttachment: tenantNetworks[OIDCTenants[user][0]].clusterAttachment(),
+								NodeSets:          testClusterNodeSets(clusterBMIT, 3),
 							}.Build(),
 						}.Build(),
 					}.Build())

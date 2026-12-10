@@ -33,7 +33,8 @@ const vmCatalogItem: ComputeInstanceCatalogItem = {
     id: 'tpl-rhel-9',
     name: 'tpl-rhel-9',
     project: '',
-    shared: false,
+    tenant: 'foo',
+    shared: true,
   },
   published: true,
   templateParameters: {},
@@ -95,6 +96,9 @@ describe('buildComputeInstanceCreatePayload', () => {
           },
         ],
         autoExternalIpAttachment: false,
+        additionalDisks: {
+          items: [],
+        },
       },
     });
   });
@@ -299,7 +303,7 @@ describe('buildComputeInstanceCreatePayload — disk storage tiers', () => {
   it('sends the boot disk tier id and name', () => {
     const values = baseValues();
     values.spec.bootDisk = {
-      sizeGib: provisioningFieldValue('20'),
+      sizeGib: provisioningFieldValue(20),
       storageTier: provisioningFieldValue({ id: 'id-balanced', name: 'balanced' }),
     };
 
@@ -314,7 +318,7 @@ describe('buildComputeInstanceCreatePayload — disk storage tiers', () => {
   it('omits storage_tier from the boot disk when no tier is selected', () => {
     const values = baseValues();
     values.spec.bootDisk = {
-      sizeGib: provisioningFieldValue('20'),
+      sizeGib: provisioningFieldValue(20),
       storageTier: provisioningFieldValue(emptyResourceSelectValue()),
     };
 
@@ -327,11 +331,11 @@ describe('buildComputeInstanceCreatePayload — disk storage tiers', () => {
   it('carries both the boot disk tier and each additional disk tier', () => {
     const values = baseValues();
     values.spec.bootDisk = {
-      sizeGib: provisioningFieldValue('20'),
+      sizeGib: provisioningFieldValue(20),
       storageTier: provisioningFieldValue({ id: 'id-fast', name: 'fast' }),
     };
     values.spec.additionalDisks = provisioningFieldValue([
-      { sizeGib: '100', storageTier: { id: 'id-bulk', name: 'bulk' } },
+      { sizeGib: 100, storageTier: { id: 'id-bulk', name: 'bulk' } },
     ]);
 
     const payload = buildComputeInstanceCreatePayload(values, vmCatalogItem);
@@ -345,46 +349,34 @@ describe('buildComputeInstanceCreatePayload — disk storage tiers', () => {
     ]);
   });
 
-  it('drops additional disk rows that have no size', () => {
+  it('sends an empty additional_disks list when no rows are present', () => {
     const values = baseValues();
-    values.spec.bootDisk = {
-      sizeGib: provisioningFieldValue('20'),
-      storageTier: provisioningFieldValue(emptyResourceSelectValue()),
-    };
-    values.spec.additionalDisks = provisioningFieldValue([
-      { sizeGib: '100', storageTier: { id: 'id-bulk', name: 'bulk' } },
-      { sizeGib: '', storageTier: { id: 'id-fast', name: 'fast' } },
-    ]);
+    values.spec.additionalDisks = provisioningFieldValue([]);
 
     const payload = buildComputeInstanceCreatePayload(values, vmCatalogItem);
 
-    expect(payload.spec?.additionalDisks?.items).toEqual([
-      { sizeGib: 100, storageTier: { id: 'id-bulk', name: 'bulk' } },
-    ]);
+    expect(payload.spec?.additionalDisks?.items).toEqual([]);
   });
 
-  it('omits additional_disks entirely when no rows have a size', () => {
-    const values = baseValues();
-    values.spec.additionalDisks = provisioningFieldValue([
-      { sizeGib: '', storageTier: { id: 'id-fast', name: 'fast' } },
-    ]);
+  it('sends an empty additional_disks list when all editable catalog disks are removed', () => {
+    const catalogItem = create(ComputeInstanceCatalogItemSchema, {
+      id: vmCatalogItem.id,
+      fields: {
+        additionalDisks: {
+          behavior: {
+            case: 'editable',
+            value: { defaultValue: { items: [{ sizeGib: 100 }] } },
+          },
+        },
+      },
+    });
+    const values = getComputeInstanceInitialValues(catalogItem);
+    values.metadata.name = 'my-vm';
+    values.spec.additionalDisks.value = [];
 
-    const payload = buildComputeInstanceCreatePayload(values, vmCatalogItem);
+    const payload = buildComputeInstanceCreatePayload(values, catalogItem);
 
-    expect(payload.spec).not.toHaveProperty('additionalDisks');
-  });
-
-  it('still sends non-empty additional disks as usual', () => {
-    const values = baseValues();
-    values.spec.additionalDisks = provisioningFieldValue([
-      { sizeGib: '100', storageTier: { id: 'id-bulk', name: 'bulk' } },
-    ]);
-
-    const payload = buildComputeInstanceCreatePayload(values, vmCatalogItem);
-
-    expect(payload.spec?.additionalDisks?.items).toEqual([
-      { sizeGib: 100, storageTier: { id: 'id-bulk', name: 'bulk' } },
-    ]);
+    expect(payload.spec?.additionalDisks?.items).toEqual([]);
   });
 });
 
@@ -404,12 +396,14 @@ describe('buildComputeInstanceCreatePayload — useDefaultNetwork', () => {
 
     const payload = buildComputeInstanceCreatePayload(values, vmCatalogItem);
 
+    expect(payload.spec?.networkAttachments).toHaveLength(1);
     expect(payload.spec?.networkAttachments).toEqual([
       {
         subnet: { id: 'subnet-1' },
         securityGroups: [{ id: 'sg-1' }],
       },
     ]);
+    expect(payload.spec?.networkAttachments?.[0]).not.toHaveProperty('primary');
   });
 
   it('omits networkAttachments when useDefaultNetwork is false but subnet is empty', () => {
@@ -450,7 +444,7 @@ describe('getComputeInstanceInitialValues — instance type', () => {
         instanceType: {
           behavior: {
             case: 'editable',
-            value: { defaultValue: { id: 'it-small', name: 'u1-small', shared: true } },
+            value: { defaultValue: { id: 'it-small', name: 'u1-small', tenant: 'shared' } },
           },
         },
       },
@@ -469,7 +463,7 @@ describe('getComputeInstanceInitialValues — instance type', () => {
         instanceType: {
           behavior: {
             case: 'locked',
-            value: { id: 'it-small', name: 'u1-small', shared: true },
+            value: { id: 'it-small', name: 'u1-small', tenant: 'shared' },
           },
         },
       },
@@ -660,11 +654,11 @@ describe('buildComputeInstanceCreatePayload — locked catalog fields', () => {
       true,
     );
     values.spec.bootDisk = {
-      sizeGib: provisioningFieldValue('20', true),
+      sizeGib: provisioningFieldValue(20, true),
       storageTier: provisioningFieldValue({ id: 'id-balanced', name: 'balanced' }, true),
     };
     values.spec.additionalDisks = provisioningFieldValue(
-      [{ sizeGib: '100', storageTier: { id: 'id-bulk', name: 'bulk' } }],
+      [{ sizeGib: 100, storageTier: { id: 'id-bulk', name: 'bulk' } }],
       true,
     );
     values.spec.networking.networkAttachment = provisioningFieldValue(

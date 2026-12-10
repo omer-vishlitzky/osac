@@ -187,6 +187,7 @@ class DiskImageReference(Base):
     name: str | None = None
     project: str | None = None
     shared: bool | None = None
+    tenant: str | None = None
 
 
 class ComputeInstanceDisk(Base):
@@ -436,6 +437,7 @@ class ClusterTemplate(BaseTemplate):
         default=TemplateTypeEnum.cluster, exclude=True
     )
     spec_defaults: ClusterTemplateSpecDefaults | None = None
+    capabilities: dict[str, bool] = pydantic.Field(default_factory=dict)
 
 
 class ComputeInstanceTemplate(BaseTemplate):
@@ -609,6 +611,7 @@ class Collection(Base):
                         yield ClusterTemplate(
                             **common,
                             spec_defaults=cluster_spec_defaults,
+                            capabilities=metadata.capabilities,
                         )
                     elif metadata.template_type == TemplateTypeEnum.addon_operator:
                         yield AddOnOperatorTemplate(

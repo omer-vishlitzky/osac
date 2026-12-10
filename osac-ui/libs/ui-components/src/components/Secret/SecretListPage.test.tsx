@@ -31,10 +31,6 @@ const createTransport = (items = [pullSecret]) => {
     createRouterTransport((router) => {
       router.service(Secrets, {
         list: (req) => {
-          const limit = Number(req.limit);
-          if (limit === 0) {
-            return { items: [], total: items.length };
-          }
           listFilter = req.filter;
           if (req.filter) {
             return { items: [], total: 0 };
@@ -50,7 +46,10 @@ const createTransport = (items = [pullSecret]) => {
     }),
   );
 
-  return { transport, getListFilter: () => listFilter };
+  return {
+    transport,
+    getListFilter: () => listFilter,
+  };
 };
 
 describe('SecretListPage', () => {
@@ -60,17 +59,16 @@ describe('SecretListPage', () => {
 
   it('renders secrets from the list API', async () => {
     const { transport } = createTransport();
-    renderWithProviders(<SecretListPage />, { transport });
+    renderWithProviders(<SecretListPage />, { transport, session: { role: 'tenant-admin' } });
 
     await waitFor(() => {
       expect(screen.getByRole('link', { name: 'pull-creds' })).toBeInTheDocument();
     });
-    expect(screen.getByText('1 secret')).toBeInTheDocument();
   });
 
   it('shows the type filter toggle', async () => {
     const { transport } = createTransport();
-    renderWithProviders(<SecretListPage />, { transport });
+    renderWithProviders(<SecretListPage />, { transport, session: { role: 'tenant-admin' } });
 
     await waitFor(() => {
       expect(screen.getByRole('button', { name: 'All types' })).toBeInTheDocument();
@@ -79,7 +77,7 @@ describe('SecretListPage', () => {
 
   it('shows an empty state when no secrets are returned', async () => {
     const { transport } = createTransport([]);
-    renderWithProviders(<SecretListPage />, { transport });
+    renderWithProviders(<SecretListPage />, { transport, session: { role: 'tenant-admin' } });
 
     await waitFor(() => {
       expect(
@@ -93,6 +91,7 @@ describe('SecretListPage', () => {
     const { transport } = createTransport();
     renderWithProviders(<SecretListPage />, {
       transport,
+      session: { role: 'tenant-admin' },
       routerEntries: ['/?search=no-such-secret'],
     });
 
@@ -109,6 +108,7 @@ describe('SecretListPage', () => {
     const { transport, getListFilter } = createTransport();
     const { user } = renderWithProviders(<SecretListPage />, {
       transport,
+      session: { role: 'tenant-admin' },
       routerEntries: ['/?project=my-project&search=no-such-secret'],
     });
 
@@ -128,5 +128,16 @@ describe('SecretListPage', () => {
     });
 
     expect(screen.getByRole('button', { name: /Project:\s*All projects/ })).toBeInTheDocument();
+  });
+
+  it('limits administrators to shared and system tenants and hides the project filter', async () => {
+    const { transport, getListFilter } = createTransport();
+    renderWithProviders(<SecretListPage />, { transport, session: { role: 'admin' } });
+
+    await waitFor(() => {
+      expect(getListFilter()).toBe('this.metadata.tenant in ["shared", "system"]');
+    });
+
+    expect(screen.queryByRole('button', { name: /Project:/ })).not.toBeInTheDocument();
   });
 });

@@ -24,7 +24,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
-	"google.golang.org/protobuf/types/known/emptypb"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	corev1 "k8s.io/api/core/v1"
@@ -855,27 +855,54 @@ var _ = Describe("ClusterOrder FeedbackReconciler", func() {
 			Expect(updated.Finalizers).To(ContainElement(osacClusterOrderFeedbackFinalizer))
 		})
 
-		It("requeues pending upgrades without an annotation but stops after timeout", func() {
-			entry := &privatev1.ClusterUpgradeHistoryEntry{}
-			entry.SetAttemptId("cp-id")
-			entry.SetState(privatev1.ClusterUpgradeState_CLUSTER_UPGRADE_STATE_PENDING)
-			entry.SetAcceptedTime(timestamppb.Now())
-			component := &privatev1.ClusterUpgradeComponent{}
-			component.SetControlPlane(&emptypb.Empty{})
-			entry.SetComponent(component)
+		It("requeues while an active upgrade attempt exists", func() {
+			active := privatev1.ClusterUpgradeAttemptState_builder{
+				ControlPlane: privatev1.ClusterUpgradeControlPlaneState_builder{
+					State: privatev1.ClusterUpgradeState_CLUSTER_UPGRADE_STATE_PENDING,
+				}.Build(),
+			}.Build()
 			remote := mockClient.getResponse.GetObject()
-			remote.GetSpec().SetControlPlaneAttemptId("cp-id")
-			remote.GetStatus().SetUpgradeHistory([]*privatev1.ClusterUpgradeHistoryEntry{entry})
+			remote.GetStatus().SetUpgradeAttemptId("cp-id")
+			remote.GetStatus().SetActiveUpgradeAttempt(active)
 
 			result, err := reconciler.Reconcile(testCtx, reconcile.Request{NamespacedName: typeNamespacedName})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result.RequeueAfter).To(Equal(time.Minute))
 			Expect(mockClient.getCount).To(Equal(1))
-			entry.SetState(privatev1.ClusterUpgradeState_CLUSTER_UPGRADE_STATE_TIMED_OUT)
+			remote.GetStatus().ClearActiveUpgradeAttempt()
 			result, err = reconciler.Reconcile(testCtx, reconcile.Request{NamespacedName: typeNamespacedName})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result.RequeueAfter).To(BeZero())
 			Expect(mockClient.getCount).To(Equal(2))
+		})
+
+		It("sends active attempt feedback without updating server-owned history", func() {
+			current := privatev1.ClusterUpgradeHistoryEntry_builder{
+				AttemptId: "current-id", SourceVersion: "4.17.0", TargetVersion: "4.18.0",
+				AcceptedTime: timestamppb.Now(), State: privatev1.ClusterUpgradeState_CLUSTER_UPGRADE_STATE_PENDING,
+			}.Build()
+			active := privatev1.ClusterUpgradeAttemptState_builder{
+				ControlPlane: privatev1.ClusterUpgradeControlPlaneState_builder{
+					State: privatev1.ClusterUpgradeState_CLUSTER_UPGRADE_STATE_PENDING,
+				}.Build(),
+			}.Build()
+			remote := mockClient.getResponse.GetObject()
+			remote.GetStatus().SetUpgradeAttemptId("current-id")
+			remote.GetStatus().SetUpgradeHistory([]*privatev1.ClusterUpgradeHistoryEntry{current})
+			remote.GetStatus().SetActiveUpgradeAttempt(active)
+			clusterOrder := &osacv1alpha1.ClusterOrder{}
+			Expect(k8sClient.Get(testCtx, typeNamespacedName, clusterOrder)).To(Succeed())
+			clusterOrder.Status.Phase = osacv1alpha1.ClusterOrderPhaseProgressing
+			Expect(k8sClient.Status().Update(testCtx, clusterOrder)).To(Succeed())
+
+			_, err := reconciler.Reconcile(testCtx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(mockClient.lastUpdate.GetStatus().GetUpgradeAttemptId()).To(Equal("current-id"))
+			Expect(mockClient.lastUpdate.GetStatus().GetActiveUpgradeAttempt()).NotTo(BeNil())
+			Expect(mockClient.lastUpdateMask.GetPaths()).To(ContainElements(
+				"status.active_upgrade_attempt", "status.upgrade_attempt_id"))
+			Expect(mockClient.lastUpdateMask.GetPaths()).NotTo(ContainElement("status.upgrade_history"))
 		})
 
 		It("should sync Progressing phase", func() {
@@ -1638,6 +1665,8 @@ var _ = Describe("ClusterOrder FeedbackReconciler", func() {
 			string(osacv1alpha1.ClusterOrderConditionClusterStorageReady),
 			string(osacv1alpha1.ClusterOrderConditionAddOnOperatorsReady),
 			string(osacv1alpha1.ClusterOrderConditionFulfillmentTrustReady),
+			string(osacv1alpha1.ClusterOrderConditionManagementPublicationReady),
+			string(osacv1alpha1.ClusterOrderConditionEndpointsReady),
 			osacv1alpha1.ConditionProgressing,
 			osacv1alpha1.ConditionDeleting,
 		}
@@ -1732,7 +1761,7 @@ var _ = Describe("ClusterOrder FeedbackReconciler", func() {
 					Spec: &privatev1.ClusterSpec{
 						NodeSets: map[string]*privatev1.ClusterNodeSet{
 							"workers": {
-								BaremetalInstanceType: privatev1.BareMetalInstanceTypeReference_builder{Id: "bmit-id", Name: "m5.xlarge"}.Build(),
+								Worker: &privatev1.ClusterNodeSet_BareMetal{BareMetal: privatev1.ClusterBareMetalWorkers_builder{InstanceType: privatev1.BareMetalInstanceTypeReference_builder{Id: "m5.xlarge", Name: "m5.xlarge", Tenant: "shared"}.Build()}.Build()},
 							},
 						},
 					},
@@ -1754,18 +1783,20 @@ var _ = Describe("ClusterOrder FeedbackReconciler", func() {
 		})
 
 		It("should propagate node set sizes to fulfillment", func() {
+			mockClient.getResponse.GetObject().GetSpec().GetNodeSets()["workers"].GetBareMetal().SetFabricInterface("eno2")
 			request := reconcile.Request{NamespacedName: typeNamespacedName}
 			result, err := reconciler.Reconcile(testCtx, request)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result.IsZero()).To(BeTrue())
 			Expect(mockClient.updateCalled).To(BeTrue())
 			Expect(mockClient.lastUpdate.GetStatus().GetNodeSets()["workers"].GetSize()).To(Equal(int32(3)))
-			Expect(mockClient.lastUpdate.GetStatus().GetNodeSets()["workers"].GetBaremetalInstanceType().GetName()).To(
+			Expect(mockClient.lastUpdate.GetStatus().GetNodeSets()["workers"].GetBareMetal().GetInstanceType().GetName()).To(
 				Equal("m5.xlarge"),
 			)
-			Expect(mockClient.lastUpdate.GetStatus().GetNodeSets()["workers"].GetBaremetalInstanceType().GetId()).To(
-				Equal("bmit-id"),
+			Expect(mockClient.lastUpdate.GetStatus().GetNodeSets()["workers"].GetBareMetal().GetInstanceType().GetId()).To(
+				Equal("m5.xlarge"),
 			)
+			Expect(mockClient.lastUpdate.GetStatus().GetNodeSets()["workers"].GetBareMetal().GetFabricInterface()).To(Equal("eno2"))
 
 			hasNodeSetsPath := false
 			for _, path := range mockClient.lastUpdateMask.GetPaths() {
@@ -1776,17 +1807,46 @@ var _ = Describe("ClusterOrder FeedbackReconciler", func() {
 			Expect(hasNodeSetsPath).To(BeTrue())
 		})
 
+		It("propagates VM counts and canonical instance-type references", func() {
+			instanceType := privatev1.InstanceTypeReference_builder{
+				Id: "vm-small", Name: "vm-small", Tenant: "shared",
+			}.Build()
+			requested := mockClient.getResponse.GetObject().GetSpec().GetNodeSets()["workers"]
+			requested.SetSize(3)
+			requested.SetVirtualMachine(privatev1.ClusterVirtualMachineWorkers_builder{InstanceType: instanceType}.Build())
+			clusterOrder := &osacv1alpha1.ClusterOrder{}
+			Expect(k8sClient.Get(testCtx, typeNamespacedName, clusterOrder)).To(Succeed())
+			clusterOrder.Spec.NodeRequests[0].BareMetal = nil
+			clusterOrder.Spec.NodeRequests[0].VirtualMachine = &osacv1alpha1.VirtualMachineNodeSpec{InstanceType: "vm-small"}
+			Expect(k8sClient.Update(testCtx, clusterOrder)).To(Succeed())
+			clusterOrder.Status.NodeRequests = []osacv1alpha1.NodeRequestStatus{{
+				NodeSet: "workers", NumberOfNodes: 2,
+				VirtualMachine: &osacv1alpha1.VirtualMachineNodeSpec{InstanceType: "vm-small"},
+			}}
+			Expect(k8sClient.Status().Update(testCtx, clusterOrder)).To(Succeed())
+
+			_, err := reconciler.Reconcile(testCtx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(mockClient.updateCalled).To(BeTrue())
+			observed := mockClient.lastUpdate.GetStatus().GetNodeSets()["workers"]
+			Expect(observed.GetSize()).To(Equal(int32(2)))
+			Expect(observed.HasBareMetal()).To(BeFalse())
+			Expect(proto.Equal(observed.GetVirtualMachine().GetInstanceType(), instanceType)).To(BeTrue())
+			Expect(mockClient.lastUpdate.GetSpec().GetNodeSets()["workers"].GetSize()).To(Equal(int32(3)))
+			Expect(mockClient.lastUpdateMask.GetPaths()).To(ContainElement("status.node_sets"))
+		})
+
 		It("repairs a status node set missing its BMIT reference", func() {
-			mockClient.getResponse.GetObject().GetStatus().SetNodeSets(map[string]*privatev1.ClusterNodeSet{
-				"workers": privatev1.ClusterNodeSet_builder{Size: ptr.To(int32(3))}.Build(),
+			mockClient.getResponse.GetObject().GetStatus().SetNodeSets(map[string]*privatev1.ClusterNodeSetStatus{
+				"workers": privatev1.ClusterNodeSetStatus_builder{Size: ptr.To(int32(3))}.Build(),
 			})
 
 			_, err := reconciler.Reconcile(testCtx, reconcile.Request{NamespacedName: typeNamespacedName})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(mockClient.updateCalled).To(BeTrue())
 			Expect(mockClient.lastUpdate.GetStatus().GetNodeSets()["workers"].GetSize()).To(Equal(int32(3)))
-			Expect(mockClient.lastUpdate.GetStatus().GetNodeSets()["workers"].GetBaremetalInstanceType().GetId()).To(
-				Equal("bmit-id"),
+			Expect(mockClient.lastUpdate.GetStatus().GetNodeSets()["workers"].GetBareMetal().GetInstanceType().GetId()).To(
+				Equal("m5.xlarge"),
 			)
 		})
 

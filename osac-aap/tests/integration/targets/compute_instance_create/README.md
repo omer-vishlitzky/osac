@@ -21,6 +21,19 @@ and VM API objects are real. Only the template's wait/annotate step is replaced
 with a no-op. No AAP server, operator, CDI/KubeVirt controllers, LVMS provisioner,
 Trident, NetApp, PVC binding or guest I/O is exercised.
 
+`volume_id_annotations` checks the tenant annotation on the persisted VM,
+its VMI template and each DataVolume, alongside disk Volume IDs and specs.
+`volume_id_validation` rejects missing or empty tenant annotations before
+resource creation without contacting Kubernetes. The fixture has a tenant
+annotation; these targets do not create a VMI or verify PVC propagation.
+
+`user_data_sources` runs the VM role against Kind for inline and
+Fulfillment-backed Linux and Windows user data. Synthetic HTTPS Keycloak and
+Fulfillment endpoints record the calls, including zero calls for inline data.
+The test checks workload Secret contents, VM volume references, malformed
+references, and redaction of synthetic secrets and tokens in Ansible output.
+The test supplies a local credential file and stops at the Kubernetes VM spec.
+
 ## Existing integration environment
 
 From `osac-aap/`, `make test` registers this target without requiring

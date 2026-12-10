@@ -16,10 +16,11 @@ Two instance groups carry networking and CaaS settings:
   `NETRIS_PASSWORD` or `NETRIS_SITE_ID`. See
   [Networking configuration](network-backend.md).
 
-The CaaS Netris steps (`NETWORK_CLASS=netris`) take the Netris controller URL,
-certificate validation and CA ConfigMap from the Netris settings in
-`aap.instanceGroups.networkFulfillment.config`; see
-[CaaS on Netris](network-backend.md#caas-on-netris).
+Netris manager settings and credentials are read directly from
+`aap.instanceGroups.networkFulfillment.config` and `.secret` by generic
+networking jobs. They are not selected through a `NETWORK_CLASS` environment
+variable. See [shared CaaS endpoint lifecycle](network-backend.md#shared-caas-endpoint-lifecycle)
+for the endpoint flow and upgrade guidance.
 
 ## How It Works
 
@@ -39,6 +40,7 @@ file and they are applied during `make install-osac`.
 | `HOSTED_CLUSTER_INFRASTRUCTURE_AVAILABILITY_POLICY` | `HighlyAvailable` | Infrastructure HA policy |
 | `DNS_CLASS` | `dns.route53.dns` | DNS backend driver role (see [DNS Backend](dns-backend.md)) |
 | `DNS_ZONE` | `EXTERNAL_ACCESS_BASE_DOMAIN` | DNS zone for record management |
+| `CI_GUEST_INGRESS_IP_RANGE` | — | Provider-reserved IPv4 range (`first-last`) for guest ingress VIPs. Required by the CI CaaS template (`osac.templates.ocp_ci_small`): each ClusterOrder claims one address from the range for its `*.apps` record. Guest cluster provisioning fails loudly when it is missing |
 
 ## Secret Variables
 

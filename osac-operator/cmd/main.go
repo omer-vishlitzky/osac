@@ -43,6 +43,7 @@ import (
 	"google.golang.org/grpc/credentials/oauth"
 	experimentalcredentials "google.golang.org/grpc/experimental/credentials"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -268,14 +269,14 @@ func addSchemesForLocalControllers(
 func addSchemesForRemoteControllers(
 	localScheme *runtime.Scheme,
 	remoteScheme *runtime.Scheme,
-	enableComputeInstance, enableTenant, enableStorage, enableNetworking bool,
+	enableCluster, enableComputeInstance, enableTenant, enableStorage, enableNetworking, enableBareMetalInstance bool,
 ) {
 	utilruntime.Must(clientgoscheme.AddToScheme(localScheme))
 	utilruntime.Must(v1alpha1.AddToScheme(localScheme))
 	if enableStorage {
 		utilruntime.Must(hypershiftv1beta1.AddToScheme(localScheme))
 	}
-	if enableNetworking {
+	if enableBareMetalInstance || enableNetworking || enableCluster {
 		utilruntime.Must(bmfov1alpha1.AddToScheme(localScheme))
 	}
 
@@ -389,10 +390,20 @@ func targetClusterFromManager(mgr mcmanager.Manager) multicluster.ClusterName {
 // newDiscoveryIgnitionFetcher verifies Assisted Service URLs with system roots and,
 // when configured, the OpenShift ingress CA used for the re-encrypt Route.
 func newDiscoveryIgnitionFetcher(reader client.Reader) (baremetalworker.IgnitionFetcher, error) {
-	if !helpers.GetEnvWithDefault(envIgnitionTrustIngressCA, false) {
-		return baremetalworker.NewIgnitionFetcher(nil), nil
+	roots, err := newIgnitionTrustRootCAs(reader)
+	if err != nil {
+		return nil, err
 	}
+	return newDiscoveryIgnitionFetcherWithRoots(roots)
+}
 
+func newIgnitionTrustRootCAs(reader client.Reader) (*x509.CertPool, error) {
+	if !helpers.GetEnvWithDefault(envIgnitionTrustIngressCA, false) {
+		return nil, nil
+	}
+	if reader == nil {
+		return nil, fmt.Errorf("cannot load OpenShift ingress CA bundle without a Kubernetes reader")
+	}
 	var bundle corev1.ConfigMap
 	key := client.ObjectKey{Name: "default-ingress-cert", Namespace: "openshift-config-managed"}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -406,6 +417,40 @@ func newDiscoveryIgnitionFetcher(reader client.Reader) (baremetalworker.Ignition
 	}
 	if !roots.AppendCertsFromPEM([]byte(bundle.Data["ca-bundle.crt"])) {
 		return nil, fmt.Errorf("OpenShift ingress CA bundle %s has no valid certificates", key)
+	}
+	return roots, nil
+}
+
+// newManagementTrustRootCAs adds the OpenShift ingress CA to the system roots
+// for ClusterOrder management Route probes. The bundle is optional on clusters
+// that do not publish it; those probes still verify against system roots.
+func newManagementTrustRootCAs(reader client.Reader) (*x509.CertPool, error) {
+	roots, err := x509.SystemCertPool()
+	if err != nil {
+		return nil, fmt.Errorf("loading system certificates: %w", err)
+	}
+	if reader == nil {
+		return roots, nil
+	}
+	var bundle corev1.ConfigMap
+	key := client.ObjectKey{Name: "default-ingress-cert", Namespace: "openshift-config-managed"}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := reader.Get(ctx, key, &bundle); err != nil {
+		if apierrors.IsNotFound(err) {
+			return roots, nil
+		}
+		return nil, fmt.Errorf("reading OpenShift ingress CA bundle %s: %w", key, err)
+	}
+	if !roots.AppendCertsFromPEM([]byte(bundle.Data["ca-bundle.crt"])) {
+		return nil, fmt.Errorf("OpenShift ingress CA bundle %s has no valid certificates", key)
+	}
+	return roots, nil
+}
+
+func newDiscoveryIgnitionFetcherWithRoots(roots *x509.CertPool) (baremetalworker.IgnitionFetcher, error) {
+	if roots == nil {
+		return baremetalworker.NewIgnitionFetcher(nil), nil
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.TLSClientConfig = &tls.Config{RootCAs: roots}
@@ -455,7 +500,18 @@ func setupClusterControllers(
 	if grpcConn != nil {
 		bmwFulfillment = baremetalworker.NewFulfillmentClientFromConn(grpcConn)
 	}
-	ignitionFetcher, err := newDiscoveryIgnitionFetcher(localMgr.GetAPIReader())
+	ignitionRoots, err := newIgnitionTrustRootCAs(localMgr.GetAPIReader())
+	if err != nil {
+		return err
+	}
+	managementRoots := ignitionRoots
+	if managementRoots == nil {
+		managementRoots, err = newManagementTrustRootCAs(localMgr.GetAPIReader())
+		if err != nil {
+			return err
+		}
+	}
+	ignitionFetcher, err := newDiscoveryIgnitionFetcherWithRoots(ignitionRoots)
 	if err != nil {
 		return err
 	}
@@ -466,6 +522,11 @@ func setupClusterControllers(
 		localMgr.GetEventRecorder("baremetalworker"),
 		os.Getenv(envClusterOrderNamespace),
 	)
+	baremetalworkerReconciler.NetworkingProvisioningEnabled = networkingProvisioningEnabled()
+	// The MAC-driven worker NMStateConfig producer is not part of this change
+	// yet; keep the approval gate off until it ships.
+	baremetalworkerReconciler.SetWorkerNetworkConfigGate(false)
+	baremetalworkerReconciler.SetNetworkingNamespace(os.Getenv(envNetworkingNamespace))
 	if grpcConn != nil {
 		baremetalworkerReconciler.SetSecretsClient(privatev1.NewSecretsClient(grpcConn))
 	}
@@ -494,6 +555,9 @@ func setupClusterControllers(
 				os.Getenv(envNetworkingNamespace),
 				provider, pollInterval, maxJobHistory,
 			)
+			reconciler.NetworkingProvisioningEnabled = networkingProvisioningEnabled()
+			reconciler.ManagementRootCAs = managementRoots
+			reconciler.Engine = engine
 			reconciler.StallThresholds = clusterOrderStallThresholdsFromEnv()
 			reconciler.Recorder = localMgr.GetEventRecorder(controller.ClusterOrderControllerName)
 			if grpcConn != nil {
@@ -621,6 +685,7 @@ func setupTenantController(mgr mcmanager.Manager, grpcConn grpc.ClientConnInterf
 	if err := (controller.NewTenantReconciler(
 		mgr,
 		tenantNamespace,
+		targetClusterFromManager(mgr),
 	)).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("tenant controller: %w", err)
 	}
@@ -700,7 +765,9 @@ func setupStorageController(mgr mcmanager.Manager, grpcConn grpc.ClientConnInter
 	if grpcConn != nil {
 		reconciler.BackendsClient = privatev1.NewStorageBackendsClient(grpcConn)
 		reconciler.TiersClient = privatev1.NewStorageTiersClient(grpcConn)
-		reconciler.SecretsClient = privatev1.NewSecretsClient(grpcConn)
+		secretsClient := privatev1.NewSecretsClient(grpcConn)
+		reconciler.SecretsClient = secretsClient
+		reconciler.VASTNFSSecretsClient = secretsClient
 	}
 	if err := reconciler.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("storage controller: %w", err)
@@ -832,22 +899,27 @@ func setupVolumeControllers(mgr mcmanager.Manager, grpcConn grpc.ClientConnInter
 		}
 	}
 
-	if err := controller.NewVolumeReconciler(
+	reconciler := controller.NewVolumeReconciler(
 		mgr,
 		volumeNamespace,
 		provisioners,
-	).SetupWithManager(mgr); err != nil {
+	)
+	if grpcConn != nil {
+		reconciler.TiersClient = privatev1.NewStorageTiersClient(grpcConn)
+		reconciler.BackendsClient = privatev1.NewStorageBackendsClient(grpcConn)
+		reconciler.SecretsClient = privatev1.NewSecretsClient(grpcConn)
+	}
+	if err := reconciler.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("volume controller: %w", err)
 	}
 	return nil
 }
 
 // newVendorProvisionerRegistry constructs the provider implementations known
-// to this operator. Every configured endpoint key is seeded as a nil entry so
-// that Lookup returns ProviderNotImplementedError for unsupported providers
-// instead of treating the registry as empty (which leaves volumes stuck in
-// Progressing). Supported providers then overwrite their nil entry with a real
-// provisioner.
+// to this operator. Configured provider/protocol routes are normalized to
+// their provider key so Lookup can select a provider provisioner. Unsupported
+// providers retain a nil entry and report ProviderNotImplementedError instead
+// of leaving volumes stuck in Progressing.
 func newVendorProvisionerRegistry(
 	reader client.Reader,
 	writer client.Client,
@@ -861,7 +933,11 @@ func newVendorProvisionerRegistry(
 	// silently treating the registry as empty (→ VolumePhaseFailed, not
 	// Progressing).
 	for key := range endpoints {
-		registry[key] = nil
+		provider := key
+		if providerName, _, protocolScoped := strings.Cut(key, "/"); protocolScoped {
+			provider = providerName
+		}
+		registry[provider] = nil
 	}
 	if _, ok := endpoints["lvms"]; ok {
 		// LVMS is in-cluster and uses Kubernetes resources directly; the
@@ -870,15 +946,15 @@ func newVendorProvisionerRegistry(
 		registry["lvms"] = controller.NewLvmsVendorProvisioner(writer, reader)
 	}
 
-	vastEndpoint, ok := endpoints["vast"]
-	if !ok {
+	vastEndpoints := vastVendorControllerEndpoints(endpoints)
+	if len(vastEndpoints) == 0 {
 		return registry, nil
 	}
 
 	provisioner, err := controller.NewVastVendorProvisioner(
 		reader,
 		configNamespace,
-		map[string]string{"vast": vastEndpoint},
+		vastEndpoints,
 	)
 	if err != nil {
 		return registry, err
@@ -888,11 +964,20 @@ func newVendorProvisionerRegistry(
 	return registry, nil
 }
 
-// parseVendorControllers parses a comma-separated list of provider=endpoint
-// pairs (e.g. "vast=vast-csi-controller.osac-csi-backends.svc:50051") into a
-// map from provider name to vendor CSI controller gRPC endpoint. The in-cluster
-// LVMS provider uses "lvms=none" as an enablement marker. An empty input yields
-// an empty map, which leaves volume provisioning disabled.
+func vastVendorControllerEndpoints(endpoints map[string]string) map[string]string {
+	result := make(map[string]string, 3)
+	for _, key := range []string{"vast", "vast/block", "vast/nfs"} {
+		if endpoint, ok := endpoints[key]; ok {
+			result[key] = endpoint
+		}
+	}
+	return result
+}
+
+// parseVendorControllers accepts provider=endpoint and
+// provider/protocol=endpoint pairs, then returns a route-to-endpoint map. The
+// in-cluster LVMS provider uses "lvms=none" as an enablement marker. Empty
+// input disables volume provisioning.
 func parseVendorControllers(s string) (map[string]string, error) {
 	result := make(map[string]string)
 	if s == "" {
@@ -1022,6 +1107,7 @@ func setupBareMetalInstanceControllers(
 	reconciler := controller.NewBareMetalInstanceCleanupReconciler(
 		localMgr.GetClient(), bareMetalInstanceNamespace, os.Getenv(envNetworkingNamespace),
 	)
+	reconciler.NetworkingProvisioningEnabled = networkingProvisioningEnabled()
 	if grpcConn != nil {
 		reconciler.BareMetalInstancesClient = privatev1.NewBareMetalInstancesClient(grpcConn)
 		reconciler.ExternalIPAttachmentsClient = privatev1.NewExternalIPAttachmentsClient(grpcConn)
@@ -1190,10 +1276,12 @@ func main() { //nolint:gocyclo // Startup orchestrates many optional controllers
 		}
 		remoteScheme = runtime.NewScheme()
 		addSchemesForRemoteControllers(localScheme, remoteScheme,
+			ctrlFlags.Cluster,
 			ctrlFlags.ComputeInstance,
 			ctrlFlags.Tenant,
 			ctrlFlags.Storage,
 			ctrlFlags.Networking,
+			ctrlFlags.BareMetalInstance,
 		)
 		remoteCluster, err = newClusterFromKubeconfig(remoteClusterKubeconfig, remoteScheme)
 		if err != nil {

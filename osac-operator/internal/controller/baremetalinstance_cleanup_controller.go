@@ -38,20 +38,23 @@ const bareMetalInstanceCleanupFinalizer = "osac.openshift.io/baremetalinstance-c
 // BareMetalInstanceCleanupReconciler removes automatically created networking resources before a BareMetalInstance is deleted.
 type BareMetalInstanceCleanupReconciler struct {
 	client.Client
-	bareMetalInstanceNamespace  string
-	networkingNamespace         string
-	pollInterval                time.Duration
-	BareMetalInstancesClient    automaticBareMetalInstancesGetter
-	ExternalIPAttachmentsClient automaticExternalIPAttachmentsClient
+	bareMetalInstanceNamespace string
+	networkingNamespace        string
+	pollInterval               time.Duration
+	// NetworkingProvisioningEnabled is global.networking.provisioningEnabled.
+	NetworkingProvisioningEnabled bool
+	BareMetalInstancesClient      automaticBareMetalInstancesGetter
+	ExternalIPAttachmentsClient   automaticExternalIPAttachmentsClient
 }
 
 // NewBareMetalInstanceCleanupReconciler creates the networking cleanup controller.
 func NewBareMetalInstanceCleanupReconciler(c client.Client, bareMetalInstanceNamespace, networkingNamespace string) *BareMetalInstanceCleanupReconciler {
 	return &BareMetalInstanceCleanupReconciler{
-		Client:                     c,
-		bareMetalInstanceNamespace: bareMetalInstanceNamespace,
-		networkingNamespace:        networkingNamespace,
-		pollInterval:               5 * time.Second,
+		Client:                        c,
+		bareMetalInstanceNamespace:    bareMetalInstanceNamespace,
+		networkingNamespace:           networkingNamespace,
+		pollInterval:                  5 * time.Second,
+		NetworkingProvisioningEnabled: true,
 	}
 }
 
@@ -115,8 +118,8 @@ func (r *BareMetalInstanceCleanupReconciler) reconcileAutomaticExternalIPAttachm
 	bmi *bmfov1alpha1.BareMetalInstance,
 	bmiID string,
 ) (ctrl.Result, error) {
-	if bmi.Status.Phase != bmfov1alpha1.BareMetalInstancePhaseReady || !hasPrimaryBareMetalInstanceAddress(bmi) ||
-		r.BareMetalInstancesClient == nil || r.ExternalIPAttachmentsClient == nil {
+	if !r.NetworkingProvisioningEnabled || r.BareMetalInstancesClient == nil || r.ExternalIPAttachmentsClient == nil ||
+		bmi.Status.Phase == bmfov1alpha1.BareMetalInstancePhaseFailed || !bmi.DeletionTimestamp.IsZero() {
 		return ctrl.Result{}, nil
 	}
 	response, err := r.BareMetalInstancesClient.Get(ctx,
@@ -132,6 +135,9 @@ func (r *BareMetalInstanceCleanupReconciler) reconcileAutomaticExternalIPAttachm
 		return ctrl.Result{}, nil
 	}
 
+	endpointReady := bmi.Status.Phase == bmfov1alpha1.BareMetalInstancePhaseReady &&
+		bmi.Status.RunStrategy == bmfov1alpha1.RunStrategyAlways && hasPrimaryBareMetalInstanceAddress(bmi)
+
 	target := automaticExternalIPAttachmentTarget{
 		owner:     autoExternalIPOwner{kind: bareMetalInstanceOwner, id: bmiID},
 		kind:      bareMetalInstanceOwner,
@@ -139,11 +145,11 @@ func (r *BareMetalInstanceCleanupReconciler) reconcileAutomaticExternalIPAttachm
 		tenant:    instance.GetMetadata().GetTenant(),
 		endpoints: []string{""},
 		availableEndpoints: map[string]bool{
-			"": true,
+			"": endpointReady,
 		},
 	}
 	return reconcileAutomaticExternalIPAttachments(ctx, r.Client, r.networkingNamespace,
-		r.ExternalIPAttachmentsClient, r.pollInterval, target)
+		r.ExternalIPAttachmentsClient, automaticExternalAccessRecheck, target)
 }
 
 func hasPrimaryBareMetalInstanceAddress(bmi *bmfov1alpha1.BareMetalInstance) bool {

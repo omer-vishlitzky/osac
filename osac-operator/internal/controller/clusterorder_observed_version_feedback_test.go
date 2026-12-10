@@ -20,7 +20,6 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	hypershiftv1beta1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
-	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -143,15 +142,15 @@ var _ = Describe("ClusterOrder live version feedback", func() {
 
 		status := &privatev1.ClusterStatus{}
 		status.SetObservedVersion("4.22.0")
-		workers := &privatev1.ClusterNodeSet{}
+		workers := &privatev1.ClusterNodeSetStatus{}
 		workers.SetObservedVersion("4.22.0")
-		status.SetNodeSets(map[string]*privatev1.ClusterNodeSet{"workers": workers})
+		status.SetNodeSets(map[string]*privatev1.ClusterNodeSetStatus{"workers": workers})
 		spec := &privatev1.ClusterSpec{}
 		spec.SetNodeSets(map[string]*privatev1.ClusterNodeSet{
 			"workers": privatev1.ClusterNodeSet_builder{
-				BaremetalInstanceType: privatev1.BareMetalInstanceTypeReference_builder{
+				BareMetal: privatev1.ClusterBareMetalWorkers_builder{InstanceType: privatev1.BareMetalInstanceTypeReference_builder{
 					Name: "bm.large",
-				}.Build(),
+				}.Build()}.Build(),
 			}.Build(),
 		})
 		mockClient = &mockClustersClient{
@@ -218,7 +217,7 @@ var _ = Describe("ClusterOrder live version feedback", func() {
 		Expect(remote.GetStatus().GetObservedVersion()).To(Equal("4.22.1"))
 		Expect(remote.GetStatus().GetNodeSets()["workers"].GetObservedVersion()).To(Equal("4.22.1"))
 		Expect(remote.GetStatus().GetUpgradeHistory()).To(BeEmpty())
-		Expect(remote.GetSpec().GetControlPlaneAttemptId()).To(BeEmpty())
+		Expect(remote.GetStatus().GetUpgradeAttemptId()).To(BeEmpty())
 		Expect(mockClient.lastUpdateMask.GetPaths()).To(ContainElements("status.observed_version", "status.node_sets"))
 
 		updates := mockClient.updateCount
@@ -254,7 +253,7 @@ var _ = Describe("ClusterOrder live version feedback", func() {
 		newPool("sibling", "another-order", "workers", "4.22.3")
 		newPool("removed", orderName, "removed", "4.22.3")
 		remote := mockClient.getResponse.GetObject()
-		removed := &privatev1.ClusterNodeSet{}
+		removed := &privatev1.ClusterNodeSetStatus{}
 		removed.SetObservedVersion("4.21.0")
 		remote.GetStatus().GetNodeSets()["removed"] = removed
 
@@ -282,19 +281,24 @@ var _ = Describe("ClusterOrder live version feedback", func() {
 		})
 		newPool("workers-pool", orderName, "workers", "4.22.1")
 		remote := mockClient.getResponse.GetObject()
-		remote.GetSpec().SetControlPlaneAttemptId("attempt-id")
-		component := &privatev1.ClusterUpgradeComponent{}
-		component.SetControlPlane(&emptypb.Empty{})
+		remote.GetStatus().SetUpgradeAttemptId("attempt-id")
 		entry := privatev1.ClusterUpgradeHistoryEntry_builder{
-			AttemptId: "attempt-id", Component: component, TargetVersion: "4.22.2",
+			AttemptId: "attempt-id", TargetVersion: "4.22.2",
 			State:        privatev1.ClusterUpgradeState_CLUSTER_UPGRADE_STATE_PENDING,
 			AcceptedTime: timestamppb.New(time.Now()),
 		}.Build()
+		active := privatev1.ClusterUpgradeAttemptState_builder{
+			ControlPlane: privatev1.ClusterUpgradeControlPlaneState_builder{
+				State: privatev1.ClusterUpgradeState_CLUSTER_UPGRADE_STATE_PENDING,
+			}.Build(),
+		}.Build()
 		remote.GetStatus().SetUpgradeHistory([]*privatev1.ClusterUpgradeHistoryEntry{entry})
+		remote.GetStatus().SetActiveUpgradeAttempt(active)
 
 		reconcileOnce()
 		Expect(remote.GetStatus().GetObservedVersion()).To(Equal("4.22.1"))
 		Expect(remote.GetStatus().GetNodeSets()["workers"].GetObservedVersion()).To(Equal("4.22.1"))
+		Expect(active.GetControlPlane().GetState()).To(Equal(privatev1.ClusterUpgradeState_CLUSTER_UPGRADE_STATE_PENDING))
 		Expect(entry.GetState()).To(Equal(privatev1.ClusterUpgradeState_CLUSTER_UPGRADE_STATE_PENDING))
 		Expect(entry.GetTargetVersion()).To(Equal("4.22.2"))
 	})

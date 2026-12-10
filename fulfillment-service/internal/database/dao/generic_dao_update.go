@@ -119,8 +119,7 @@ func (r *UpdateRequest[O]) do(ctx context.Context) (response *UpdateResponse[O],
 		return
 	}
 
-	// Build the SQL statement. When optimistic locking is enabled add a version condition to the where clause
-	// so that the update only succeeds if the version matches.
+	// Build the SQL statement. It doesn't check the version: the generic server does that while holding the row lock.
 	var buffer strings.Builder
 	fmt.Fprintf(&buffer, `update %s set`, r.dao.table)
 	addColumn := func(name string, value any) {
@@ -146,6 +145,9 @@ func (r *UpdateRequest[O]) do(ctx context.Context) (response *UpdateResponse[O],
 		creator    string
 		version    int32
 	)
+	if err = r.setLocalVariables(ctx); err != nil {
+		return
+	}
 	err = func() (err error) {
 		row := r.queryRow(ctx, updateOpType, sql, r.sql.params...)
 		start := time.Now()
@@ -174,6 +176,7 @@ func (r *UpdateRequest[O]) do(ctx context.Context) (response *UpdateResponse[O],
 
 	// Prepare the result:
 	object := r.cloneObject(r.object)
+	canonicalizeSharedTenantSelectors(object.ProtoReflect())
 	metadata = r.makeMetadata(makeMetadataArgs{
 		creationTs:  creationTs,
 		deletionTs:  deletionTs,

@@ -234,18 +234,14 @@ func (s *ComputeInstanceCatalogItemsServer) Update(ctx context.Context,
 		return nil, publicInputMappingError(err, "failed to process compute instance catalog item")
 	}
 
-	if request.GetUpdateMask() == nil {
-		// Preserve private metadata under a row lock so a concurrent finalizer update cannot be lost.
+	if request.GetUpdateMask() == nil && privateCatalogItem.GetMetadata() == nil {
+		// A nil-mask update without metadata would clear the stored name, labels and annotations, so copy
+		// them from the locked row.
 		current, err := getLockedReferenceResource(ctx, s.delegate.generic.dao, id)
 		if err != nil {
 			return nil, resourceLookupError(err, "catalog item", id, "", grpccodes.NotFound)
 		}
-		metadata := cloneMessage(current.GetMetadata())
-		if privateCatalogItem.GetMetadata() == nil {
-			privateCatalogItem.SetMetadata(metadata)
-		} else {
-			privateCatalogItem.GetMetadata().SetFinalizers(metadata.GetFinalizers())
-		}
+		privateCatalogItem.SetMetadata(cloneMessage(current.GetMetadata()))
 	}
 
 	privateRequest := &privatev1.ComputeInstanceCatalogItemsUpdateRequest{}
@@ -276,11 +272,20 @@ func (s *ComputeInstanceCatalogItemsServer) Delete(ctx context.Context,
 	privateRequest := &privatev1.ComputeInstanceCatalogItemsDeleteRequest{}
 	privateRequest.SetId(request.GetId())
 
-	_, err = s.delegate.Delete(ctx, privateRequest)
+	privateResponse, err := s.delegate.Delete(ctx, privateRequest)
 	if err != nil {
 		return nil, err
 	}
 
+	publicCatalogItem := &publicv1.ComputeInstanceCatalogItem{}
+	err = s.outMapper.Copy(ctx, privateResponse.GetObject(), publicCatalogItem)
+	if err != nil {
+		s.logger.ErrorContext(ctx, "Failed to map private compute instance catalog item to public", slog.Any("error", err))
+		return nil, grpcstatus.Errorf(grpccodes.Internal, "failed to process compute instance catalog item")
+	}
+
+	// Create the public response:
 	response = &publicv1.ComputeInstanceCatalogItemsDeleteResponse{}
+	response.SetObject(publicCatalogItem)
 	return
 }

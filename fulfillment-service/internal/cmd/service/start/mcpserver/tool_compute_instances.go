@@ -17,11 +17,14 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
+	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	publicv1 "github.com/osac-project/osac/proto/gen/osac/public/v1"
 )
@@ -81,6 +84,8 @@ type ComputeInstanceNetworkAttachmentInput struct {
 }
 
 type CreateComputeInstanceOutput struct {
+	writeResult
+
 	ID      string `json:"id"`
 	Version int32  `json:"version"`
 	State   string `json:"state"`
@@ -94,10 +99,41 @@ type UpdateComputeInstanceInput struct {
 }
 
 type UpdateComputeInstanceOutput struct {
+	writeResult
+
 	ID       string   `json:"id"`
 	Version  int32    `json:"version"`
 	State    string   `json:"state"`
 	Warnings []string `json:"warnings,omitempty"`
+}
+
+type SetComputeInstancePowerInput struct {
+	ID      string `json:"id" jsonschema:"compute instance ID from get_resource"`
+	Version int32  `json:"version" jsonschema:"current metadata.version from get_resource; must be greater than zero"`
+	Action  string `json:"action" jsonschema:"power action: start or stop"`
+}
+
+type SetComputeInstancePowerOutput struct {
+	writeResult
+
+	ID          string `json:"id"`
+	Version     int32  `json:"version"`
+	State       string `json:"state"`
+	RunStrategy string `json:"run_strategy"`
+}
+
+type RestartComputeInstanceInput struct {
+	ID      string `json:"id" jsonschema:"compute instance ID from get_resource"`
+	Version int32  `json:"version" jsonschema:"current metadata.version from get_resource; must be greater than zero"`
+}
+
+type RestartComputeInstanceOutput struct {
+	writeResult
+
+	ID                 string `json:"id"`
+	Version            int32  `json:"version"`
+	State              string `json:"state"`
+	RestartRequestedAt string `json:"restart_requested_at"`
 }
 
 type DeleteComputeInstanceInput struct {
@@ -105,6 +141,8 @@ type DeleteComputeInstanceInput struct {
 }
 
 type DeleteComputeInstanceOutput struct {
+	writeResult
+
 	ID string `json:"id"`
 }
 
@@ -129,7 +167,7 @@ func handleCreateComputeInstance(
 		if err != nil {
 			return nil, CreateComputeInstanceOutput{}, err
 		}
-		project, err := preflightCreateComputeInstancePrerequisites(ctx, clients, input)
+		project, err := preflightCreateComputeInstancePrerequisites(ctx, clients, input, spec)
 		if err != nil {
 			return nil, CreateComputeInstanceOutput{}, err
 		}
@@ -138,14 +176,37 @@ func handleCreateComputeInstance(
 			metadata.Tenant = project.GetMetadata().GetTenant()
 			metadata.Project = project.GetMetadata().GetName()
 		}
+		createID := uuid.NewString()
 		response, err := clients.instances.Create(ctx, publicv1.ComputeInstancesCreateRequest_builder{
 			Object: publicv1.ComputeInstance_builder{
+				Id:       createID,
 				Metadata: metadata.Build(),
 				Spec:     spec,
 			}.Build(),
 		}.Build())
 		if err != nil {
-			return nil, CreateComputeInstanceOutput{}, safePublicAPIError(err)
+			if !isDefiniteComputeInstanceCreateError(err) {
+				verificationCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), toolCallTimeout)
+				defer cancel()
+				verified, getErr := clients.instances.Get(verificationCtx,
+					publicv1.ComputeInstancesGetRequest_builder{Id: createID}.Build(),
+				)
+				if getErr == nil && verified != nil && verified.GetObject() != nil &&
+					verified.GetObject().GetId() == createID {
+					created := verified.GetObject()
+					output := CreateComputeInstanceOutput{
+						ID:      created.GetId(),
+						Version: created.GetMetadata().GetVersion(),
+						State:   created.GetStatus().GetState().String(),
+					}
+					output.setOriginalGRPCCode(status.Code(err).String())
+					return nil, output, nil
+				}
+				unknownOutcome := safeUnknownOutcomeError("ComputeInstance", createID)
+				setOriginalGRPCCode(unknownOutcome, status.Code(err).String())
+				return nil, CreateComputeInstanceOutput{}, unknownOutcome
+			}
+			return nil, CreateComputeInstanceOutput{}, safeComputeInstanceWriteAPIError(err)
 		}
 		created := response.GetObject()
 		return nil, CreateComputeInstanceOutput{
@@ -156,8 +217,31 @@ func handleCreateComputeInstance(
 	}
 }
 
+func isDefiniteComputeInstanceCreateError(err error) bool {
+	// ResourceExhausted can follow a committed Create when its response exceeds
+	// the client receive limit, so Create must verify that outcome by ID.
+	switch status.Code(err) {
+	case codes.InvalidArgument,
+		codes.Unauthenticated,
+		codes.PermissionDenied,
+		codes.NotFound,
+		codes.AlreadyExists,
+		codes.Aborted,
+		codes.FailedPrecondition,
+		codes.Unimplemented:
+		return true
+	default:
+		return false
+	}
+}
+
+// preflightCreateComputeInstancePrerequisites verifies the caller-visible resources and copies
+// their stored tenants into full references so ID lookups resolve in the selected scopes.
 func preflightCreateComputeInstancePrerequisites(
-	ctx context.Context, clients computeInstanceClients, input CreateComputeInstanceInput,
+	ctx context.Context,
+	clients computeInstanceClients,
+	input CreateComputeInstanceInput,
+	spec *publicv1.ComputeInstanceSpec,
 ) (*publicv1.Project, error) {
 	catalogResponse, err := clients.catalogItems.Get(ctx, publicv1.ComputeInstanceCatalogItemsGetRequest_builder{
 		Id: input.CatalogItem,
@@ -170,6 +254,7 @@ func preflightCreateComputeInstancePrerequisites(
 			"catalog item %s is not published", input.CatalogItem,
 		))
 	}
+	spec.GetCatalogItem().SetTenant(catalogResponse.GetObject().GetMetadata().GetTenant())
 
 	if input.DiskImageID != "" {
 		imageResponse, imageErr := clients.diskImages.Get(ctx, publicv1.DiskImagesGetRequest_builder{
@@ -183,6 +268,7 @@ func preflightCreateComputeInstancePrerequisites(
 				"disk image %s is obsolete", input.DiskImageID,
 			))
 		}
+		spec.GetDiskImage().SetTenant(imageResponse.GetObject().GetMetadata().GetTenant())
 	}
 
 	var selectedProject *publicv1.Project
@@ -209,12 +295,13 @@ func preflightCreateComputeInstancePrerequisites(
 	}
 
 	if input.InstanceTypeID != "" {
-		_, instanceTypeErr := clients.instanceTypes.Get(ctx, publicv1.InstanceTypesGetRequest_builder{
+		instanceTypeResponse, instanceTypeErr := clients.instanceTypes.Get(ctx, publicv1.InstanceTypesGetRequest_builder{
 			Id: input.InstanceTypeID,
 		}.Build())
 		if instanceTypeErr != nil {
 			return nil, safePrerequisiteError("instance type", input.InstanceTypeID, instanceTypeErr)
 		}
+		spec.GetInstanceType().SetTenant(instanceTypeResponse.GetObject().GetMetadata().GetTenant())
 	}
 	if input.BootDisk != nil && input.BootDisk.StorageTierID != "" {
 		_, storageTierErr := clients.storageTiers.Get(ctx, publicv1.StorageTiersGetRequest_builder{
@@ -390,6 +477,7 @@ func computeInstanceNetworkAttachmentsFromInput(input []ComputeInstanceNetworkAt
 	return attachments, nil
 }
 
+// handleUpdateComputeInstance applies catalog-policy-approved fields to a versioned instance.
 func handleUpdateComputeInstance(
 	clients computeInstanceClients,
 ) mcp.ToolHandlerFor[UpdateComputeInstanceInput, UpdateComputeInstanceOutput] {
@@ -408,15 +496,9 @@ func handleUpdateComputeInstance(
 			return nil, UpdateComputeInstanceOutput{}, err
 		}
 
-		currentResponse, err := clients.instances.Get(ctx, publicv1.ComputeInstancesGetRequest_builder{
-			Id: input.ID,
-		}.Build())
+		current, err := getComputeInstanceAtVersion(ctx, clients.instances, input.ID, input.Version)
 		if err != nil {
-			return nil, UpdateComputeInstanceOutput{}, safePrerequisiteError("ComputeInstance", input.ID, err)
-		}
-		current := currentResponse.GetObject()
-		if current.GetMetadata().GetVersion() != input.Version {
-			return nil, UpdateComputeInstanceOutput{}, safeStaleVersionError()
+			return nil, UpdateComputeInstanceOutput{}, err
 		}
 
 		catalogItemID := current.GetSpec().GetCatalogItem().GetId()
@@ -431,8 +513,9 @@ func handleUpdateComputeInstance(
 			}
 		}
 
+		var instanceTypeTenant string
 		if input.InstanceTypeID != "" {
-			_, instanceTypeErr := clients.instanceTypes.Get(ctx, publicv1.InstanceTypesGetRequest_builder{
+			instanceTypeResponse, instanceTypeErr := clients.instanceTypes.Get(ctx, publicv1.InstanceTypesGetRequest_builder{
 				Id: input.InstanceTypeID,
 			}.Build())
 			if instanceTypeErr != nil {
@@ -440,13 +523,16 @@ func handleUpdateComputeInstance(
 					"instance type", input.InstanceTypeID, instanceTypeErr,
 				)
 			}
+			instanceTypeTenant = instanceTypeResponse.GetObject().GetMetadata().GetTenant()
 		}
 		paths := make([]string, 0, 2)
 		metadata := publicv1.Metadata_builder{Version: input.Version}
 		spec := publicv1.ComputeInstanceSpec_builder{}
 		if input.InstanceTypeID != "" {
 			paths = append(paths, "spec.instance_type")
-			spec.InstanceType = publicv1.InstanceTypeReference_builder{Id: input.InstanceTypeID}.Build()
+			spec.InstanceType = publicv1.InstanceTypeReference_builder{
+				Id: input.InstanceTypeID, Tenant: instanceTypeTenant,
+			}.Build()
 		}
 		if input.RunStrategy != "" {
 			paths = append(paths, "spec.run_strategy")
@@ -468,11 +554,15 @@ func handleUpdateComputeInstance(
 			if status.Code(err) == codes.FailedPrecondition {
 				return nil, UpdateComputeInstanceOutput{}, safeUpdatePreconditionError()
 			}
-			return nil, UpdateComputeInstanceOutput{}, safePublicAPIError(err)
+			return nil, UpdateComputeInstanceOutput{}, safeComputeInstanceWriteAPIError(err)
 		}
 		updated := response.GetObject()
+		updatedID := updated.GetId()
+		if updatedID == "" {
+			updatedID = input.ID
+		}
 		return nil, UpdateComputeInstanceOutput{
-			ID:       input.ID,
+			ID:       updatedID,
 			Version:  updated.GetMetadata().GetVersion(),
 			State:    updated.GetStatus().GetState().String(),
 			Warnings: response.GetWarnings(),
@@ -491,6 +581,215 @@ func safeUpdatePreconditionError() error {
 		"Choose an available instance type with the same GPU configuration.",
 	}
 	return envelope
+}
+
+// getComputeInstanceAtVersion returns the instance only when its version matches the caller's view.
+func getComputeInstanceAtVersion(
+	ctx context.Context, client publicv1.ComputeInstancesClient, id string, version int32,
+) (*publicv1.ComputeInstance, error) {
+	response, err := client.Get(ctx, publicv1.ComputeInstancesGetRequest_builder{Id: id}.Build())
+	if err != nil {
+		return nil, safePrerequisiteError("ComputeInstance", id, err)
+	}
+	current := response.GetObject()
+	if current.GetMetadata().GetVersion() != version {
+		return nil, safeStaleVersionError()
+	}
+	return current, nil
+}
+
+// nextComputeInstanceRestartRequestedAt creates a restart signal later than the persisted signal.
+func nextComputeInstanceRestartRequestedAt(
+	now time.Time, previous *timestamppb.Timestamp,
+) *timestamppb.Timestamp {
+	next := now.UTC().Truncate(time.Second)
+	if previous != nil {
+		previousSecond := previous.AsTime().UTC().Truncate(time.Second)
+		if !next.After(previousSecond) {
+			next = previousSecond.Add(time.Second)
+		}
+	}
+	return timestamppb.New(next)
+}
+
+// safeComputeInstanceUpdateError maps public update failures to stable MCP errors.
+func safeComputeInstanceUpdateError(err error) error {
+	if status.Code(err) == codes.Aborted {
+		return safeStaleVersionError()
+	}
+	if status.Code(err) == codes.FailedPrecondition {
+		return safeUpdatePreconditionError()
+	}
+	return safePublicAPIError(err)
+}
+
+// handleSetComputeInstancePower changes run strategy after checking catalog-item policy.
+func handleSetComputeInstancePower(
+	clients computeInstanceClients,
+) mcp.ToolHandlerFor[SetComputeInstancePowerInput, SetComputeInstancePowerOutput] {
+	return func(
+		ctx context.Context, req *mcp.CallToolRequest, input SetComputeInstancePowerInput,
+	) (*mcp.CallToolResult, SetComputeInstancePowerOutput, error) {
+		var err error
+		input, err = normalizeSetComputeInstancePowerInput(input)
+		if err != nil {
+			return nil, SetComputeInstancePowerOutput{}, safeInvalidRequestError(err)
+		}
+		ctx, cancel := toolCallContext(ctx)
+		defer cancel()
+		ctx, err = forwardAPIToken(ctx, req)
+		if err != nil {
+			return nil, SetComputeInstancePowerOutput{}, err
+		}
+		current, err := getComputeInstanceAtVersion(ctx, clients.instances, input.ID, input.Version)
+		if err != nil {
+			return nil, SetComputeInstancePowerOutput{}, err
+		}
+
+		runStrategy := publicv1.ComputeInstanceRunStrategy_COMPUTE_INSTANCE_RUN_STRATEGY_ALWAYS
+		if input.Action == "stop" {
+			runStrategy = publicv1.ComputeInstanceRunStrategy_COMPUTE_INSTANCE_RUN_STRATEGY_HALTED
+		}
+		catalogItemID := current.GetSpec().GetCatalogItem().GetId()
+		if catalogItemID != "" {
+			catalogResponse, catalogErr := clients.catalogItems.Get(ctx,
+				publicv1.ComputeInstanceCatalogItemsGetRequest_builder{Id: catalogItemID}.Build())
+			if catalogErr != nil {
+				return nil, SetComputeInstancePowerOutput{}, safePrerequisiteError(
+					"catalog item", catalogItemID, catalogErr,
+				)
+			}
+			if err := validateUpdateAgainstCatalogItem(UpdateComputeInstanceInput{
+				RunStrategy: computeInstanceRunStrategyName(runStrategy),
+			}, catalogResponse.GetObject().GetFields()); err != nil {
+				return nil, SetComputeInstancePowerOutput{}, err
+			}
+		}
+
+		response, err := clients.instances.Update(ctx, publicv1.ComputeInstancesUpdateRequest_builder{
+			Object: publicv1.ComputeInstance_builder{
+				Id:       input.ID,
+				Metadata: publicv1.Metadata_builder{Version: input.Version}.Build(),
+				Spec: publicv1.ComputeInstanceSpec_builder{
+					RunStrategy: runStrategy.Enum(),
+				}.Build(),
+			}.Build(),
+			UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"spec.run_strategy"}},
+			Lock:       true,
+		}.Build())
+		if err != nil {
+			return nil, SetComputeInstancePowerOutput{}, safeComputeInstanceUpdateError(err)
+		}
+		updated := response.GetObject()
+		updatedID := updated.GetId()
+		if updatedID == "" {
+			updatedID = input.ID
+		}
+		return nil, SetComputeInstancePowerOutput{
+			ID:          updatedID,
+			Version:     updated.GetMetadata().GetVersion(),
+			State:       updated.GetStatus().GetState().String(),
+			RunStrategy: computeInstanceRunStrategyName(updated.GetSpec().GetRunStrategy()),
+		}, nil
+	}
+}
+
+// handleRestartComputeInstance advances the restart signal using a version-locked update.
+func handleRestartComputeInstance(
+	client publicv1.ComputeInstancesClient,
+) mcp.ToolHandlerFor[RestartComputeInstanceInput, RestartComputeInstanceOutput] {
+	return func(
+		ctx context.Context, req *mcp.CallToolRequest, input RestartComputeInstanceInput,
+	) (*mcp.CallToolResult, RestartComputeInstanceOutput, error) {
+		var err error
+		input, err = normalizeRestartComputeInstanceInput(input)
+		if err != nil {
+			return nil, RestartComputeInstanceOutput{}, safeInvalidRequestError(err)
+		}
+		ctx, cancel := toolCallContext(ctx)
+		defer cancel()
+		ctx, err = forwardAPIToken(ctx, req)
+		if err != nil {
+			return nil, RestartComputeInstanceOutput{}, err
+		}
+		current, err := getComputeInstanceAtVersion(ctx, client, input.ID, input.Version)
+		if err != nil {
+			return nil, RestartComputeInstanceOutput{}, err
+		}
+
+		restartRequestedAt := nextComputeInstanceRestartRequestedAt(
+			time.Now().UTC(), current.GetSpec().GetRestartRequestedAt(),
+		)
+		response, err := client.Update(ctx, publicv1.ComputeInstancesUpdateRequest_builder{
+			Object: publicv1.ComputeInstance_builder{
+				Id:       input.ID,
+				Metadata: publicv1.Metadata_builder{Version: input.Version}.Build(),
+				Spec: publicv1.ComputeInstanceSpec_builder{
+					RestartRequestedAt: restartRequestedAt,
+				}.Build(),
+			}.Build(),
+			UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"spec.restart_requested_at"}},
+			Lock:       true,
+		}.Build())
+		if err != nil {
+			return nil, RestartComputeInstanceOutput{}, safeComputeInstanceUpdateError(err)
+		}
+		updated := response.GetObject()
+		updatedID := updated.GetId()
+		if updatedID == "" {
+			updatedID = input.ID
+		}
+		updatedRestartRequestedAt := updated.GetSpec().GetRestartRequestedAt()
+		if updatedRestartRequestedAt == nil {
+			updatedRestartRequestedAt = restartRequestedAt
+		}
+		return nil, RestartComputeInstanceOutput{
+			ID:                 updatedID,
+			Version:            updated.GetMetadata().GetVersion(),
+			State:              updated.GetStatus().GetState().String(),
+			RestartRequestedAt: updatedRestartRequestedAt.AsTime().UTC().Format(time.RFC3339Nano),
+		}, nil
+	}
+}
+
+// normalizeSetComputeInstancePowerInput trims identifiers and validates the requested power action.
+func normalizeSetComputeInstancePowerInput(input SetComputeInstancePowerInput) (SetComputeInstancePowerInput, error) {
+	input.ID = strings.TrimSpace(input.ID)
+	input.Action = strings.ToLower(strings.TrimSpace(input.Action))
+	if input.ID == "" {
+		return SetComputeInstancePowerInput{}, fmt.Errorf("id is required")
+	}
+	if input.Version < 1 {
+		return SetComputeInstancePowerInput{}, fmt.Errorf("version must be greater than zero")
+	}
+	if input.Action != "start" && input.Action != "stop" {
+		return SetComputeInstancePowerInput{}, fmt.Errorf("action must be start or stop")
+	}
+	return input, nil
+}
+
+// normalizeRestartComputeInstanceInput trims the identifier and requires a current version.
+func normalizeRestartComputeInstanceInput(input RestartComputeInstanceInput) (RestartComputeInstanceInput, error) {
+	input.ID = strings.TrimSpace(input.ID)
+	if input.ID == "" {
+		return RestartComputeInstanceInput{}, fmt.Errorf("id is required")
+	}
+	if input.Version < 1 {
+		return RestartComputeInstanceInput{}, fmt.Errorf("version must be greater than zero")
+	}
+	return input, nil
+}
+
+// computeInstanceRunStrategyName returns the stable API name for a run strategy.
+func computeInstanceRunStrategyName(value publicv1.ComputeInstanceRunStrategy) string {
+	switch value {
+	case publicv1.ComputeInstanceRunStrategy_COMPUTE_INSTANCE_RUN_STRATEGY_ALWAYS:
+		return "ALWAYS"
+	case publicv1.ComputeInstanceRunStrategy_COMPUTE_INSTANCE_RUN_STRATEGY_HALTED:
+		return "HALTED"
+	default:
+		return "UNSPECIFIED"
+	}
 }
 
 func normalizeUpdateComputeInstanceInput(input UpdateComputeInstanceInput) (UpdateComputeInstanceInput, error) {
@@ -562,8 +861,21 @@ func handleDeleteComputeInstance(
 		}
 		_, err = client.Delete(ctx, publicv1.ComputeInstancesDeleteRequest_builder{Id: input.ID}.Build())
 		if err != nil {
-			return nil, DeleteComputeInstanceOutput{}, safePublicAPIError(err)
+			return nil, DeleteComputeInstanceOutput{}, safeComputeInstanceWriteAPIError(err)
 		}
-		return nil, DeleteComputeInstanceOutput(input), nil
+		return nil, DeleteComputeInstanceOutput{ID: input.ID}, nil
 	}
+}
+
+// safeComputeInstanceWriteAPIError maps write errors to safe MCP envelopes.
+func safeComputeInstanceWriteAPIError(err error) error {
+	originalCode := status.Code(err).String()
+	if reference, ok := missingSecretReferenceFromAPIError(err); ok {
+		safeError := safeMissingSecretReferenceError(reference)
+		setOriginalGRPCCode(safeError, originalCode)
+		return safeError
+	}
+	safeError := safePublicAPIError(err)
+	setOriginalGRPCCode(safeError, originalCode)
+	return safeError
 }

@@ -75,6 +75,106 @@ var _ = Describe("ClusterOrder Integration Tests", func() {
 		return instance
 	}
 
+	Context("typed worker requests", func() {
+		DescribeTable("round-trips worker configuration in spec and status", func(name string, request osacv1alpha1.NodeRequest) {
+			instance := newTestClusterOrder("cluster-order-typed-" + name)
+			instance.Spec.NodeRequests = []osacv1alpha1.NodeRequest{request}
+			Expect(k8sClient.Create(ctx, instance)).To(Succeed())
+			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, instance)).To(Succeed()) })
+			instance = getClusterOrder(instance.Name)
+			Expect(instance.Spec.NodeRequests).To(Equal([]osacv1alpha1.NodeRequest{request}))
+
+			pool := readyClusterOrderNodePool("workers", 2)
+			pool.Labels[agentInstanceTypeLabel] = "old-worker-type"
+			Expect(reconciler.handleNodePool(ctx, instance, &pool)).To(Succeed())
+			Expect(instance.Status.NodeRequests).To(BeEmpty())
+
+			pool.Labels[agentInstanceTypeLabel] = "worker-type"
+			Expect(reconciler.handleNodePool(ctx, instance, &pool)).To(Succeed())
+			Expect(k8sClient.Status().Update(ctx, instance)).To(Succeed())
+			instance = getClusterOrder(instance.Name)
+			expectedNodeRequests := []osacv1alpha1.NodeRequestStatus{{
+				NodeSet: "workers", NumberOfNodes: 2, BareMetal: request.BareMetal, VirtualMachine: request.VirtualMachine,
+			}}
+			Expect(instance.Status.NodeRequests).To(Equal(expectedNodeRequests))
+
+			pool.Labels[agentInstanceTypeLabel] = "old-worker-type"
+			pool.Status.Replicas = 1
+			Expect(reconciler.handleNodePool(ctx, instance, &pool)).To(Succeed())
+			Expect(instance.Status.NodeRequests).To(Equal(expectedNodeRequests))
+		},
+			Entry("bare metal", "bm", osacv1alpha1.NodeRequest{
+				NodeSet: "workers", NumberOfNodes: 3,
+				BareMetal: &osacv1alpha1.BareMetalNodeSpec{InstanceType: "worker-type", FabricInterface: "eno2"},
+			}),
+			Entry("virtual machine", "vm", osacv1alpha1.NodeRequest{
+				NodeSet: "workers", NumberOfNodes: 3,
+				VirtualMachine: &osacv1alpha1.VirtualMachineNodeSpec{InstanceType: "worker-type"},
+			}),
+		)
+
+		DescribeTable("rejects invalid worker configuration in spec and status", func(name string, request osacv1alpha1.NodeRequest) {
+			instance := newTestClusterOrder("cluster-order-invalid-" + name)
+			instance.Spec.NodeRequests = []osacv1alpha1.NodeRequest{request}
+			Expect(apierrors.IsInvalid(k8sClient.Create(ctx, instance))).To(BeTrue())
+
+			instance.Spec.NodeRequests[0].BareMetal = nil
+			instance.Spec.NodeRequests[0].VirtualMachine = &osacv1alpha1.VirtualMachineNodeSpec{InstanceType: "vm-small"}
+			Expect(k8sClient.Create(ctx, instance)).To(Succeed())
+			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, instance)).To(Succeed()) })
+			instance.Status.NodeRequests = []osacv1alpha1.NodeRequestStatus{{
+				NodeSet: "workers", NumberOfNodes: 2, BareMetal: request.BareMetal, VirtualMachine: request.VirtualMachine,
+			}}
+			Expect(apierrors.IsInvalid(k8sClient.Status().Update(ctx, instance))).To(BeTrue())
+		},
+			Entry("neither kind", "neither", osacv1alpha1.NodeRequest{
+				NodeSet: "workers", NumberOfNodes: 3,
+			}),
+			Entry("both kinds", "both", osacv1alpha1.NodeRequest{
+				NodeSet: "workers", NumberOfNodes: 3,
+				BareMetal:      &osacv1alpha1.BareMetalNodeSpec{InstanceType: "bm-standard"},
+				VirtualMachine: &osacv1alpha1.VirtualMachineNodeSpec{InstanceType: "vm-small"},
+			}),
+			Entry("empty VM type", "empty-vm", osacv1alpha1.NodeRequest{
+				NodeSet: "workers", NumberOfNodes: 3,
+				VirtualMachine: &osacv1alpha1.VirtualMachineNodeSpec{},
+			}),
+		)
+
+		It("holds VM provisioning while allowing deletion reconciliation", func() {
+			instance := newTestClusterOrder("cluster-order-vm-provisioning")
+			instance.Spec.NodeRequests = []osacv1alpha1.NodeRequest{{
+				NodeSet: "workers", NumberOfNodes: 3,
+				VirtualMachine: &osacv1alpha1.VirtualMachineNodeSpec{InstanceType: "vm-small"},
+			}}
+			Expect(k8sClient.Create(ctx, instance)).To(Succeed())
+			DeferCleanup(func() {
+				latest := getClusterOrder(instance.Name)
+				latest.Finalizers = nil
+				Expect(k8sClient.Update(ctx, latest)).To(Succeed())
+			})
+			request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(instance)}
+			result, err := reconciler.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.IsZero()).To(BeTrue())
+			instance = getClusterOrder(instance.Name)
+			Expect(instance.Finalizers).To(BeEmpty())
+			Expect(instance.Status.ProvisioningJobs).To(BeEmpty())
+			Expect(provider.provisionCallCount).To(BeZero())
+			namespace, err := reconciler.findNamespace(ctx, instance)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(namespace).To(BeNil())
+
+			instance.Finalizers = []string{"test.osac.openshift.io/hold"}
+			Expect(k8sClient.Update(ctx, instance)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, instance)).To(Succeed())
+			reconciler.ProvisioningProvider = nil
+			_, err = reconciler.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(getClusterOrder(instance.Name).Status.Phase).To(Equal(osacv1alpha1.ClusterOrderPhaseDeleting))
+		})
+	})
+
 	It("rejects changes to the complete network attachment", func() {
 		const name = "cluster-order-immutable-network-attachment"
 		instance := newTestClusterOrder(name)
@@ -297,6 +397,46 @@ var _ = Describe("ClusterOrder Integration Tests", func() {
 			job := provisioning.FindLatestJobByType(instance.Status.ProvisioningJobs, osacv1alpha1.JobTypeProvision)
 			Expect(job).NotTo(BeNil())
 			Expect(job.State).To(Equal(osacv1alpha1.JobStateRunning))
+		})
+
+		It("dispatches one job for a node-image batch", func() {
+			const name = "cluster-order-node-image-dispatch"
+			instance := newTestClusterOrder(name)
+			instance.Annotations = map[string]string{osacv1alpha1.UpgradeAttemptIDAnnotation: "cluster-id"}
+			instance.Spec.NodeRequests = []osacv1alpha1.NodeRequest{{
+				NodeSet: "compute", NumberOfNodes: 1,
+				BareMetal:    &osacv1alpha1.BareMetalNodeSpec{InstanceType: "worker"},
+				ReleaseImage: "quay.io/ocp/release:4.17.0",
+			}}
+			Expect(k8sClient.Create(ctx, instance)).To(Succeed())
+			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, instance)).To(Succeed()) })
+
+			instance = getClusterOrder(name)
+			Expect(reconciler.handleDesiredConfigVersion(instance)).To(Succeed())
+			_, err := reconciler.handleProvisioning(ctx, instance)
+			Expect(err).NotTo(HaveOccurred())
+			provider.setProvisionJobState(osacv1alpha1.JobStateSucceeded, "Completed")
+			instance = getClusterOrder(name)
+			_, err = reconciler.handleProvisioning(ctx, instance)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Status().Update(ctx, instance)).To(Succeed())
+
+			instance = getClusterOrder(name)
+			instance.Spec.NodeRequests[0].ReleaseImage = "quay.io/ocp/release:4.18.0"
+			instance.Annotations[osacv1alpha1.UpgradeAttemptIDAnnotation] = "cluster-id-next"
+			Expect(k8sClient.Update(ctx, instance)).To(Succeed())
+			instance = getClusterOrder(name)
+			Expect(reconciler.handleDesiredConfigVersion(instance)).To(Succeed())
+			_, err = reconciler.handleProvisioning(ctx, instance)
+			Expect(err).NotTo(HaveOccurred())
+
+			provider.mu.Lock()
+			callsAfterImageBatch := provider.provisionCallCount
+			provider.mu.Unlock()
+			Expect(callsAfterImageBatch).To(Equal(2))
+
+			instance = getClusterOrder(name)
+			Expect(countProvisionJobs(instance)).To(Equal(2))
 		})
 
 		It("should provision through the full lifecycle: trigger, running, succeeded", func() {
@@ -677,6 +817,31 @@ var _ = Describe("ClusterOrder Integration Tests", func() {
 	})
 
 	Context("Field immutability", func() {
+		It("allows one-time migration of the automatic endpoint capability from unset to true", func() {
+			const name = "cluster-order-migrate-endpoint-capability"
+			instance := newTestClusterOrder(name)
+			Expect(k8sClient.Create(ctx, instance)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(k8sClient.Delete(ctx, instance)).To(Succeed())
+			})
+
+			instance = getClusterOrder(name)
+			instance.Spec.SupportsAutomaticCaaSEndpoints = true
+			instance.Spec.NodeRequests = []osacv1alpha1.NodeRequest{{
+				NodeSet: "workers", NumberOfNodes: 2,
+				BareMetal: &osacv1alpha1.BareMetalNodeSpec{InstanceType: "worker"},
+			}}
+			Expect(k8sClient.Update(ctx, instance)).To(Succeed(),
+				"the new capability and unrelated spec updates must migrate together")
+
+			instance = getClusterOrder(name)
+			Expect(instance.Spec.SupportsAutomaticCaaSEndpoints).To(BeTrue())
+			instance.Spec.SupportsAutomaticCaaSEndpoints = false
+			err := k8sClient.Update(ctx, instance)
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "the migrated capability must remain immutable")
+			Expect(err.Error()).To(ContainSubstring("supportsAutomaticCaaSEndpoints is immutable"))
+		})
+
 		It("should reject updates to templateID", func() {
 			const name = "cluster-order-immutable-template"
 			instance := newTestClusterOrder(name)

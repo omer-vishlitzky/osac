@@ -118,16 +118,14 @@ jobs:
       id: validate
       run: |
         set -euo pipefail
-        # Accepts an optional prerelease suffix (e.g. a release-branch
-        # freeze build's "-rc.1") -- same grammar as validate_semver
-        # (osac-installer/scripts/lib.sh), minus build metadata (unused
-        # by this pipeline). SLUG below must still match
+        # Same grammar as RELEASE_VERSION_RE (osac-installer/scripts/lib.sh):
+        # X.Y.Z or X.Y.Z-rc.N. SLUG below must still match
         # osac-build-and-publish.yaml's own version_slug computation
         # exactly (a plain dot-to-hyphen replace, no other
         # transformation), which is why it isn't restricted to only the
         # X.Y.Z portion.
-        if [[ ! "${RELEASE_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
-          echo "::error::release_version '${RELEASE_VERSION}' is not a valid semver (with an optional prerelease suffix)" >&2
+        if [[ ! "${RELEASE_VERSION}" =~ ^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})(-rc\.[1-9][0-9]{0,5})?$ ]]; then
+          echo "::error::release_version '${RELEASE_VERSION}' is not a valid release version (X.Y.Z or X.Y.Z-rc.N)" >&2
           exit 1
         fi
         SLUG="${RELEASE_VERSION//./-}"
@@ -158,7 +156,7 @@ jobs:
     - name: Log in to Konflux cluster
       uses: redhat-actions/oc-login@2a1614bc977c054c8786c8e35fc9534bd0ddc156  # v2.0.1
       with:
-        openshift_server_url: https://api.kflux-prd-rh02.0fk9.p1.openshiftapps.com:6443
+        openshift_server_url: ${{ vars.KONFLUX_API_URL }}
         openshift_token: ${{ secrets.KONFLUX_SA_TOKEN }}
         namespace: osac-tenant
 
@@ -261,6 +259,15 @@ jobs:
             if [[ "${get_output}" == *"NotFound"* ]]; then
               echo "::warning::${label} prod ReleasePlan '${name}' not found -- OSAC-1090 has not landed yet (or landed under a different name than expected). ${label} promotion will be skipped." >&2
               echo "false"
+            elif [[ "${get_output}" == *"is forbidden"* ]]; then
+              # This job's service account (konflux-bot-0, role
+              # konflux-releaser-bot-actions) may create and read Releases and
+              # Snapshots but not ReleasePlans, so the read is refused whether
+              # or not the plan exists, and every real run stopped here. The
+              # plans are live; the Release created later fails with a clear
+              # error if one is ever missing.
+              echo "::warning::${label} prod ReleasePlan '${name}' could not be checked: the service account may not read ReleasePlans. Continuing; creating the Release fails if the plan is missing." >&2
+              echo "true"
             else
               echo "${label} ReleasePlan lookup for '${name}' failed: ${get_output}" >&2
               echo "::error::${label} ReleasePlan lookup for '${name}' failed with an error other than NotFound (auth/network issue?) -- see the plain-text line just above in this step's raw log for details, deliberately not repeated in this annotation." >&2
@@ -314,7 +321,7 @@ jobs:
     - name: Log in to Konflux cluster
       uses: redhat-actions/oc-login@2a1614bc977c054c8786c8e35fc9534bd0ddc156  # v2.0.1
       with:
-        openshift_server_url: https://api.kflux-prd-rh02.0fk9.p1.openshiftapps.com:6443
+        openshift_server_url: ${{ vars.KONFLUX_API_URL }}
         openshift_token: ${{ secrets.KONFLUX_SA_TOKEN }}
         namespace: osac-tenant
 
@@ -509,7 +516,10 @@ jobs:
         needs.resolve-and-verify.outputs.image-ready != 'true' ||
         needs.promote-image.result == 'success'
       )
-    environment: production
+    # No environment: production here. This job only stamps hostnames and
+    # pushes a marker tag, nothing reaches the registry. The reviewer gates
+    # stay on promote-image and release-prod-chart, the two jobs that
+    # publish, so a promotion asks for two approvals, not three.
     runs-on: osac-ci
     # continue-on-error mirrors stamp-and-release-charts' own stance:
     # charts are new/unproven enough here that a stamping failure
@@ -530,7 +540,7 @@ jobs:
     - name: Log in to Konflux cluster
       uses: redhat-actions/oc-login@2a1614bc977c054c8786c8e35fc9534bd0ddc156  # v2.0.1
       with:
-        openshift_server_url: https://api.kflux-prd-rh02.0fk9.p1.openshiftapps.com:6443
+        openshift_server_url: ${{ vars.KONFLUX_API_URL }}
         openshift_token: ${{ secrets.KONFLUX_SA_TOKEN }}
         namespace: osac-tenant
 
@@ -611,6 +621,17 @@ jobs:
     # than resting entirely on that one git-side safeguard: it also
     # catches the case of someone manually force-moving this specific
     # tag outside of normal automation.
+    # actions/checkout cleans the workspace, which is where oc-login wrote
+    # kubeconfig.yaml, so the login at the top of this job is gone by now.
+    # Log in again before the next oc call.
+    - name: Log in to Konflux cluster again after checkout
+      if: steps.dedup.outputs.already-released != 'true'
+      uses: redhat-actions/oc-login@2a1614bc977c054c8786c8e35fc9534bd0ddc156  # v2.0.1
+      with:
+        openshift_server_url: ${{ vars.KONFLUX_API_URL }}
+        openshift_token: ${{ secrets.KONFLUX_SA_TOKEN }}
+        namespace: osac-tenant
+
     - name: Verify checked-out commit matches the validated chart Snapshot
       if: steps.dedup.outputs.already-released != 'true'
       run: |
@@ -659,7 +680,10 @@ jobs:
         set -euo pipefail
         git config user.name "github-actions[bot]"
         git config user.email "github-actions[bot]@users.noreply.github.com"
-        git add -A
+        # Stage tracked files only. The re-login above leaves an untracked
+        # kubeconfig.yaml (with the service-account token) in the workspace,
+        # which a blanket "git add -A" would commit and push in the tag.
+        git add -u
         if git diff --cached --quiet; then
           echo "::error::No chart stamping changes staged -- refusing to push" >&2
           exit 1
@@ -728,7 +752,7 @@ jobs:
     - name: Log in to Konflux cluster
       uses: redhat-actions/oc-login@2a1614bc977c054c8786c8e35fc9534bd0ddc156  # v2.0.1
       with:
-        openshift_server_url: https://api.kflux-prd-rh02.0fk9.p1.openshiftapps.com:6443
+        openshift_server_url: ${{ vars.KONFLUX_API_URL }}
         openshift_token: ${{ secrets.KONFLUX_SA_TOKEN }}
         namespace: osac-tenant
 
@@ -930,7 +954,7 @@ jobs:
     - name: Log in to Konflux cluster
       uses: redhat-actions/oc-login@2a1614bc977c054c8786c8e35fc9534bd0ddc156  # v2.0.1
       with:
-        openshift_server_url: https://api.kflux-prd-rh02.0fk9.p1.openshiftapps.com:6443
+        openshift_server_url: ${{ vars.KONFLUX_API_URL }}
         openshift_token: ${{ secrets.KONFLUX_SA_TOKEN }}
         namespace: osac-tenant
 
@@ -1268,3 +1292,16 @@ jobs:
         curl -sf --max-time 15 -X POST "${SLACK_WEBHOOK_URL}" \
           -H "Content-Type: application/json" \
           -d @"$PAYLOAD"
+
+        # stamp-prod-chart, wait-for-prod-chart-build and release-prod-chart
+        # use continue-on-error, so the run reads green even when the chart
+        # never published. Fail here so the run status matches the Slack
+        # message.
+        if [[ "${HEADER_TEXT}" != ":white_check_mark:"* ]]; then
+          echo "::error::Production promotion of ${VERSION} is incomplete: image=${IMAGE_TEXT}, chart=${CHART_TEXT}" >&2
+          # The chart jobs report success to GitHub even when they fail, so
+          # "Re-run failed jobs" would only rerun this notification and reuse
+          # the old outputs.
+          echo "::error::To retry, use Re-run all jobs or dispatch this workflow again, not Re-run failed jobs." >&2
+          exit 1
+        fi

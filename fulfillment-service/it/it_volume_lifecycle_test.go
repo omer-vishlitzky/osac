@@ -22,6 +22,7 @@ import (
 	. "github.com/onsi/gomega"
 	grpccodes "google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/fieldmaskpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -185,7 +186,7 @@ var _ = Describe("Volume lifecycle", func() {
 			}.Build())
 		Expect(err).ToNot(HaveOccurred())
 		vol := getResp.GetObject()
-		Expect(vol.GetStatus().GetState()).To(Equal(privatev1.VolumeState_VOLUME_STATE_CREATING))
+		Expect(vol.GetStatus().GetState()).To(Equal(privatev1.VolumeState_VOLUME_STATE_PENDING))
 		Expect(vol.GetStatus().GetProvider()).To(Equal("vast"))
 		Expect(vol.GetStatus().ProtoReflect().Descriptor().Fields().ByName("backend")).To(BeNil())
 		Expect(vol.GetStatus().GetProtocol()).To(Equal(privatev1.StorageProtocol_STORAGE_PROTOCOL_BLOCK))
@@ -233,9 +234,13 @@ var _ = Describe("Volume lifecycle", func() {
 		volObj.GetStatus().SetStateTransitionTime(timestamppb.New(time.Now()))
 		volObj.GetStatus().SetVendorVolumeId("test-vendor-vol-123")
 
+		// Mask out the finalizers, which the reconciler may change after the read.
 		_, err = volumesClient.Update(ctx,
 			privatev1.VolumesUpdateRequest_builder{
 				Object: volObj,
+				UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{
+					"status.state", "status.state_transition_time", "status.vendor_volume_id",
+				}},
 			}.Build())
 		Expect(err).ToNot(HaveOccurred())
 

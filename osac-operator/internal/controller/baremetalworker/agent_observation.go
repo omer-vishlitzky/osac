@@ -11,6 +11,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/osac-project/osac/osac-operator/api/v1alpha1"
+	"github.com/osac-project/osac/osac-operator/internal/controller/assistedservice"
 )
 
 // listAgents returns the union of both supported Agent selectors, scoped to the
@@ -20,7 +21,7 @@ import (
 // matched first. If either List fails the observation is unknown: a partial list
 // is never treated as complete absence evidence.
 func (r *Reconciler) listAgents(ctx context.Context, co *v1alpha1.ClusterOrder) (*unstructured.UnstructuredList, error) {
-	infraEnvName := co.Name + infraEnvNameSuffix
+	infraEnvName := assistedservice.InfraEnvName(co.Name)
 	selectors := []client.MatchingLabels{
 		{infraEnvAgentLabel: infraEnvName},
 		{clusterOrderLabel: co.Name},
@@ -72,6 +73,19 @@ func projectAgentWorkerPhases(
 			return nil, err
 		}
 		if association.state == agentEstablished {
+			uid := string(association.agent.GetUID())
+			if uid == "" {
+				return nil, fmt.Errorf("established Agent %s has no UID", association.agent.GetName())
+			}
+			if w.Agent == nil {
+				w.Agent = &v1alpha1.WorkerAgentReference{Name: association.agent.GetName(), UID: uid}
+			}
+			if w.Agent.Name != association.agent.GetName() || w.Agent.UID != uid {
+				// A same-name replacement is a different Agent incarnation and
+				// cannot resume readiness or authorize cleanup.
+				w.Phase = workerPhaseWaitingForAgent
+				continue
+			}
 			w.Phase = deriveWorkerPhase(association.agent, w.Name)
 			continue
 		}
@@ -114,7 +128,7 @@ func agentInstalled(agent *unstructured.Unstructured) bool {
 			continue
 		}
 		status, _, _ := unstructured.NestedString(condition, "status")
-		return status == "True"
+		return status == conditionStatusTrue
 	}
 
 	state, _, _ := unstructured.NestedString(agent.Object, "status", "debugInfo", "state")

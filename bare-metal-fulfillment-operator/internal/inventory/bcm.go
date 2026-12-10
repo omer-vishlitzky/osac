@@ -27,7 +27,6 @@ import (
 	"strings"
 
 	"github.com/prometheus/client_golang/prometheus"
-	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/certwatcher"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -35,6 +34,7 @@ import (
 	"github.com/osac-project/osac/bare-metal-fulfillment-operator/internal/baremetalhost"
 	"github.com/osac-project/osac/bare-metal-fulfillment-operator/internal/bcmclient"
 	"github.com/osac-project/osac/bare-metal-fulfillment-operator/internal/bmcdiscovery"
+	"github.com/osac-project/osac/bare-metal-fulfillment-operator/internal/credentials"
 	"github.com/osac-project/osac/bare-metal-fulfillment-operator/internal/shared"
 )
 
@@ -45,6 +45,7 @@ const certBaseDir = "/etc/osac/certs"
 // without depending on the bcmclient package.
 //
 //go:generate mockgen -source=$GOFILE -destination=bcm_mock_test.go -package=$GOPACKAGE BCMAPI,BMCDiscoverer
+//go:generate mockgen -destination=credentials_writer_mock_test.go -package=$GOPACKAGE github.com/osac-project/osac/bare-metal-fulfillment-operator/internal/credentials Writer
 type BCMAPI interface {
 	CertWatcher() *certwatcher.CertWatcher
 	GetDevices(ctx context.Context) ([]bcmclient.Device, error)
@@ -124,18 +125,25 @@ func ParseBCMOptions(options map[string]any) (*BCMClientConfig, error) {
 // BCMClient implements inventory.Client by wrapping a BCMAPI
 // for BCM API communication and a baremetalhost.BMHLifecycleManager for BMH lifecycle.
 type BCMClient struct {
-	client        BCMAPI
-	bmhManager    baremetalhost.BMHLifecycleManager
-	bmcDiscoverer BMCDiscoverer
-	hostClass     string
+	client            BCMAPI
+	bmhManager        baremetalhost.BMHLifecycleManager
+	credentialsWriter credentials.Writer
+	bmcDiscoverer     BMCDiscoverer
+	hostClass         string
 }
 
 // NewBCMClient creates a BCM inventory client with injected dependencies.
-func NewBCMClient(client BCMAPI, bmhManager baremetalhost.BMHLifecycleManager, hostClass string) *BCMClient {
+func NewBCMClient(
+	client BCMAPI,
+	bmhManager baremetalhost.BMHLifecycleManager,
+	credentialsWriter credentials.Writer,
+	hostClass string,
+) *BCMClient {
 	return &BCMClient{
-		client:     client,
-		bmhManager: bmhManager,
-		hostClass:  hostClass,
+		client:            client,
+		bmhManager:        bmhManager,
+		credentialsWriter: credentialsWriter,
+		hostClass:         hostClass,
 	}
 }
 
@@ -482,13 +490,17 @@ func (c *BCMClient) ensureBMHExists(ctx context.Context, device *bcmclient.Devic
 		return err
 	}
 
-	// Secret name is derived from the BMH so the two stay coupled.
-	secretName := bmhName + bmcSecretSuffix
-	if err := c.bmhManager.EnsureBMCSecret(ctx, secretName, username, password, bareMetalInstanceID); err != nil {
+	if err := c.credentialsWriter.Create(ctx, credentials.Reference{HostID: bmhName, BMIID: bareMetalInstanceID}, credentials.BMC{
+		Username: []byte(username),
+		Password: []byte(password),
+	}); err != nil {
 		return fmt.Errorf("failed to create BMC credentials Secret for host %q: %w", device.Hostname, err)
 	}
 
-	params := bmhCreateParams(bmhName, bmcAddress, secretName, device.MAC, bareMetalInstanceID)
+	// BCM-created hosts verify the BMC certificate; a per-host setting is
+	// tracked under OSAC-7116.
+	params := baremetalhost.NewCreateParams(bmhName, bmcAddress, device.MAC, bareMetalInstanceID,
+		baremetalhost.CreateOptions{})
 	if err := c.bmhManager.CreateBMH(ctx, params); err != nil {
 		return fmt.Errorf("failed to create BareMetalHost for %s: %w", device.Hostname, err)
 	}
@@ -496,30 +508,6 @@ func (c *BCMClient) ensureBMHExists(ctx context.Context, device *bcmclient.Devic
 	log.V(1).Info("BareMetalHost ensured", "hostname", device.Hostname, "bmcAddress", bmcAddress)
 	return nil
 }
-
-// bmhCreateParams builds the BareMetalHost creation parameters. Namespace is
-// intentionally omitted from ConsumerRef: the consumer is identified by an
-// opaque ID, not a resolvable namespace/name — matching the Metal3 adapter's
-// documented convention, which is sufficient for BMO's claim mechanism.
-func bmhCreateParams(bmhName, bmcAddress, secretName, bootMAC, bareMetalInstanceID string) baremetalhost.CreateParams {
-	return baremetalhost.CreateParams{
-		Name:              bmhName,
-		BMCAddress:        bmcAddress,
-		CredentialsSecret: secretName,
-		BootMACAddress:    bootMAC,
-		ConsumerRef: &corev1.ObjectReference{
-			APIVersion: "osac.openshift.io/v1alpha1",
-			Kind:       "BareMetalInstance",
-			Name:       bareMetalInstanceID,
-		},
-		Labels: map[string]string{
-			Metal3ManagedByLabel: shared.OsacDefaultManagedByValue,
-		},
-	}
-}
-
-// bmcSecretSuffix is appended to the BMH name to name operator-created BMC Secrets.
-const bmcSecretSuffix = "-bmc-secret"
 
 // resolveBMCCredentials resolves the per-host BMC username/password from BCM,
 // following BCM's own inheritance order (device → category → partition
@@ -707,7 +695,7 @@ func (c *BCMClient) deleteBCMResources(ctx context.Context, hostname, ownerUID s
 	if exists {
 		return fmt.Errorf("BareMetalHost %s deletion pending", hostname)
 	}
-	return c.bmhManager.DeleteBMCSecret(ctx, hostname+bmcSecretSuffix, ownerUID)
+	return c.credentialsWriter.Delete(ctx, credentials.Reference{HostID: hostname, BMIID: ownerUID})
 }
 
 func (c *BCMClient) clearBCMAssignment(ctx context.Context, hostname, bareMetalInstanceID string, labels []string) (bool, error) {

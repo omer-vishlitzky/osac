@@ -32,9 +32,6 @@ secrets:
   netboxToken: "osac-netbox-token"
   netboxCA: "osac-netbox-ca"
 
-configMaps:
-  profiles: "osac-profiles"
-
 env:
   aapUrl: ""
   aapTokenSecretName: "osac-aap-api-token"
@@ -60,7 +57,10 @@ netbox:
   tokenSecretKey: "token"
   tokenValue: ""
   caCert: ""
-  allowInsecureHTTP: false
+  # Verify the BMC's TLS certificate on the BareMetalHosts this backend creates.
+  # Leave true unless the BMCs use untrusted certificates; a single device can
+  # override it with the NetBox custom field osac_bmc_certificate_verification.
+  enableBMCCertificateVerification: true
 
 bcm:
   enabled: false

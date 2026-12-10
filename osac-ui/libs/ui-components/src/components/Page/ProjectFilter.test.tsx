@@ -61,6 +61,33 @@ describe('ProjectFilter', () => {
     expect(setProjects).toHaveBeenCalledWith(['foo.bar']);
   });
 
+  it('lists each project path once when several tenants have it', async () => {
+    const withTenant = (project: Project, tenant: string): Project =>
+      ({
+        ...project,
+        id: `${project.id}-${tenant}`,
+        metadata: { ...project.metadata, tenant },
+      }) as Project;
+    const { user } = renderWithProviders(<ProjectFilter />, {
+      apiFixtures: {
+        projects: [
+          ...projects.map((project) => withTenant(project, 'tenant-1')),
+          ...projects.map((project) => withTenant(project, 'tenant-2')),
+        ],
+      },
+    });
+
+    await user.click(await screen.findByRole('button', { name: /All projects/ }));
+
+    expect(screen.getAllByRole('option', { name: 'Root' })).toHaveLength(1);
+    expect(screen.getAllByRole('option', { name: 'foo' })).toHaveLength(1);
+    expect(screen.getAllByRole('option', { name: 'bar' })).toHaveLength(1);
+
+    await user.click(screen.getByRole('option', { name: 'Root' }));
+
+    expect(setProjects).toHaveBeenCalledWith(['']);
+  });
+
   it('keeps the menu open while adding and removing selected projects', async () => {
     mockSessionProjects(['foo']);
     const { user, rerender } = renderWithProviders(<ProjectFilter />, {
@@ -79,6 +106,27 @@ describe('ProjectFilter', () => {
 
     expect(setProjects).toHaveBeenLastCalledWith(['foo.bar']);
     expect(screen.getByRole('listbox')).toBeInTheDocument();
+  });
+
+  it('supports a controlled single-project selection without the root', async () => {
+    const onChange = vi.fn();
+    const { user } = renderWithProviders(
+      <ProjectFilter
+        mode="single"
+        selected={['foo.bar']}
+        onChange={onChange}
+        syncUrl={false}
+        includeRoot={false}
+      />,
+      { apiFixtures: { projects } },
+    );
+
+    await user.click(await screen.findByRole('button', { name: /Project:\s*bar/ }));
+
+    expect(screen.queryByRole('option', { name: 'Root' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('option', { name: 'foo' }));
+
+    expect(onChange).toHaveBeenCalledWith(['foo']);
   });
 
   it('distinguishes selecting Root from clearing the filter with All projects', async () => {

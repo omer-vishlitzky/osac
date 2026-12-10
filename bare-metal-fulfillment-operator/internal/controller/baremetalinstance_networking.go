@@ -18,8 +18,16 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"net"
+	"strings"
 
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -27,33 +35,160 @@ import (
 
 	"github.com/osac-project/osac/bare-metal-fulfillment-operator/api/v1alpha1"
 	opv1alpha1 "github.com/osac-project/osac/osac-operator/api/v1alpha1"
-	"github.com/osac-project/osac/osac-operator/pkg/provisioning"
 )
 
+const (
+	// bareMetalInstanceIDLabel carries the API ID of a BareMetalInstance.
+	bareMetalInstanceIDLabel = "osac.openshift.io/baremetalinstance-uuid"
+
+	// tenantAnnotation carries the tenant API ID of a BareMetalInstance and of
+	// its NetworkAttachment.
+	tenantAnnotation = "osac.openshift.io/tenant"
+
+	networkAttachmentCreateRejectedMessage = "Network attachment create was rejected"
+	networkAttachmentCleanupMessage        = "Waiting for network attachment cleanup"
+)
+
+// errSelectedPortMACUnavailable marks a selected port whose MAC address the
+// inventory does not have, or has in an invalid form. Retrying cannot fix it.
+var errSelectedPortMACUnavailable = errors.New("selected port MAC address unavailable")
+
+// primaryNetworkAttachment returns the BareMetalInstance's primary network
+// attachment. A single attachment is the primary one even when primary is
+// omitted, as the API defines. It returns nil when there is none.
+func primaryNetworkAttachment(bmi *v1alpha1.BareMetalInstance) *v1alpha1.BareMetalNetworkAttachment {
+	attachments := bmi.Spec.NetworkAttachments
+	for i := range attachments {
+		if attachments[i].Primary {
+			return &attachments[i]
+		}
+	}
+	if len(attachments) == 1 {
+		return &attachments[0]
+	}
+	return nil
+}
+
+func (r *BareMetalInstanceReconciler) networkingRequested(bmi *v1alpha1.BareMetalInstance) bool {
+	return len(bmi.Spec.NetworkAttachments) > 0
+}
+
+// networkAttachmentKey returns the key of the NetworkAttachment of a
+// BareMetalInstance's attachment: baremetalinstance-<BMI API ID>-<interface>,
+// next to the BareMetalInstance. It returns false when the BareMetalInstance has
+// no API ID label, so it cannot have a NetworkAttachment.
+func networkAttachmentKey(
+	bmi *v1alpha1.BareMetalInstance, attachment *v1alpha1.BareMetalNetworkAttachment,
+) (client.ObjectKey, bool) {
+	id := bmi.Labels[bareMetalInstanceIDLabel]
+	if id == "" {
+		return client.ObjectKey{}, false
+	}
+	return client.ObjectKey{
+		Namespace: bmi.Namespace,
+		Name: opv1alpha1.NetworkAttachmentName(
+			opv1alpha1.NetworkAttachmentTargetBareMetalInstance, id, attachment.Interface),
+	}, true
+}
+
+// getNetworkAttachmentForDeletion reads the attachment once per deletion pass.
+// It skips the read when BMF has no network finalizer or no attachment is
+// requested. Cleanup does not gate on NetworkingEnabled.
+func (r *BareMetalInstanceReconciler) getNetworkAttachmentForDeletion(
+	ctx context.Context, bmi *v1alpha1.BareMetalInstance,
+) (*opv1alpha1.NetworkAttachment, error) {
+	if !controllerutil.ContainsFinalizer(bmi, BareMetalInstanceNetworkingFinalizer) ||
+		!r.networkingRequested(bmi) {
+		return nil, nil
+	}
+	attachment := primaryNetworkAttachment(bmi)
+	if attachment == nil {
+		return nil, nil
+	}
+	key, ok := networkAttachmentKey(bmi, attachment)
+	if !ok {
+		return nil, nil
+	}
+	return r.getNetworkAttachment(ctx, key)
+}
+
+func setNetworkingProvisioningDisabled(bmi *v1alpha1.BareMetalInstance) {
+	bmi.Status.NetworkAttachmentStatuses = nil
+	setNetworkAttachmentsReady(bmi, metav1.ConditionTrue, v1alpha1.HostConditionReasonProvisioningDisabled,
+		"Network attachment provisioning is disabled; no attachment was created")
+	bmi.SetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete, metav1.ConditionTrue,
+		v1alpha1.HostConditionReasonProvisioningDisabled,
+		"Network handoff is disabled; no host power cycle was requested")
+	bmi.SetStatusCondition(v1alpha1.HostConditionIPDiscoveryComplete, metav1.ConditionTrue,
+		v1alpha1.HostConditionReasonProvisioningDisabled,
+		"IP lease discovery is disabled; no lease was queried")
+}
+
+// getNetworkAttachment reads a NetworkAttachment directly from the API server.
+// It returns nil when the NetworkAttachment does not exist.
+func (r *BareMetalInstanceReconciler) getNetworkAttachment(
+	ctx context.Context, key client.ObjectKey,
+) (*opv1alpha1.NetworkAttachment, error) {
+	na := &opv1alpha1.NetworkAttachment{}
+	if err := r.apiReaderOrClient().Get(ctx, key, na); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("get NetworkAttachment %s: %w", key.Name, err)
+	}
+	return na, nil
+}
+
+// normalizeMAC returns a MAC address in lowercase, colon-separated form. It
+// accepts ':' or '-' separators in any case.
+func normalizeMAC(mac string) (string, error) {
+	hw, err := net.ParseMAC(strings.TrimSpace(mac))
+	if err != nil || len(hw) != 6 {
+		return "", fmt.Errorf("invalid MAC address %q", mac)
+	}
+	return hw.String(), nil
+}
+
+// selectedPortMAC returns the inventory MAC address of a host interface. An
+// error wrapping errSelectedPortMACUnavailable is final; any other error is an
+// inventory backend failure and is worth a retry.
+func (r *BareMetalInstanceReconciler) selectedPortMAC(
+	ctx context.Context, bmi *v1alpha1.BareMetalInstance, iface string,
+) (string, error) {
+	if r.InventoryClient == nil {
+		return "", fmt.Errorf("%w: inventory client not configured", errSelectedPortMACUnavailable)
+	}
+	macs, err := r.InventoryClient.GetHostLogicalPortMACs(ctx, bmi.Spec.ExternalHostID)
+	if err != nil {
+		return "", fmt.Errorf("get the logical port MAC addresses of host %s: %w", bmi.Spec.ExternalHostID, err)
+	}
+	mac := macs[iface]
+	if mac == "" {
+		return "", fmt.Errorf("%w: the inventory has no MAC address for interface %q", errSelectedPortMACUnavailable, iface)
+	}
+	normalized, err := normalizeMAC(mac)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", errSelectedPortMACUnavailable, err)
+	}
+	return normalized, nil
+}
+
+func setNetworkAttachmentsReady(bmi *v1alpha1.BareMetalInstance, status metav1.ConditionStatus, reason, message string) {
+	bmi.SetStatusCondition(v1alpha1.HostConditionNetworkAttachmentsReady, status, reason, message)
+}
+
+// reconcileNetworking creates the BareMetalInstance's NetworkAttachment and
+// mirrors its readiness. The osac-operator networking controller runs the
+// Fabric Manager task that moves the host's port to the tenant network.
 func (r *BareMetalInstanceReconciler) reconcileNetworking(
 	ctx context.Context,
 	bareMetalInstance *v1alpha1.BareMetalInstance,
 ) (ctrl.Result, error) {
-	log := logf.FromContext(ctx)
+	// NetworkingEnabled is gated by reconcileNetworkProvisionAndDiscovery before
+	// this is called.
 
-	if len(bareMetalInstance.Spec.NetworkAttachments) == 0 {
-		bareMetalInstance.SetStatusCondition(
-			v1alpha1.HostConditionNetworkAttachmentsReady,
-			metav1.ConditionTrue,
-			"Skipped",
-			"No network attachments configured",
-		)
-		return ctrl.Result{}, nil
-	}
-
-	if r.NetworkingProvider == nil {
-		log.Info("Networking provider not configured, skipping network attachment provisioning")
-		bareMetalInstance.SetStatusCondition(
-			v1alpha1.HostConditionNetworkAttachmentsReady,
-			metav1.ConditionTrue,
-			"Skipped",
-			"Networking provider not configured",
-		)
+	if !r.networkingRequested(bareMetalInstance) {
+		setNetworkAttachmentsReady(bareMetalInstance, metav1.ConditionTrue, "Skipped", "No network attachments configured")
 		return ctrl.Result{}, nil
 	}
 
@@ -64,84 +199,183 @@ func (r *BareMetalInstanceReconciler) reconcileNetworking(
 		return ctrl.Result{}, nil
 	}
 
-	log.Info("Reconciling network attachments", "count", len(bareMetalInstance.Spec.NetworkAttachments))
+	attachment := primaryNetworkAttachment(bareMetalInstance)
+	if attachment == nil {
+		setNetworkAttachmentsReady(bareMetalInstance, metav1.ConditionFalse, v1alpha1.HostConditionReasonTemplateFailed,
+			"the BareMetalInstance has no primary network attachment")
+		return ctrl.Result{}, nil
+	}
+	// The interface name is part of the NetworkAttachment name.
+	if errs := validation.IsDNS1123Label(attachment.Interface); len(errs) > 0 {
+		setNetworkAttachmentsReady(bareMetalInstance, metav1.ConditionFalse, v1alpha1.HostConditionReasonTemplateFailed,
+			fmt.Sprintf("interface %q is not a valid DNS label: %s", attachment.Interface, strings.Join(errs, "; ")))
+		return ctrl.Result{}, nil
+	}
+	key, ok := networkAttachmentKey(bareMetalInstance, attachment)
+	if !ok {
+		setNetworkAttachmentsReady(bareMetalInstance, metav1.ConditionFalse, v1alpha1.HostConditionReasonTemplateFailed,
+			fmt.Sprintf("the BareMetalInstance has no %s label", bareMetalInstanceIDLabel))
+		return ctrl.Result{}, nil
+	}
 
-	desiredVersion, err := provisioning.ComputeDesiredConfigVersion(struct {
-		NetworkAttachments []v1alpha1.BareMetalNetworkAttachment
-		ExternalHostID     string
-		HostClass          string
-	}{
-		bareMetalInstance.Spec.NetworkAttachments,
-		bareMetalInstance.Spec.ExternalHostID,
-		bareMetalInstance.Spec.HostClass,
-	})
+	r.initNetworkAttachmentStatuses(bareMetalInstance)
+	na, err := r.getNetworkAttachment(ctx, key)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 
-	if bareMetalInstance.Status.NetworkingJobs == nil {
-		bareMetalInstance.Status.NetworkingJobs = []opv1alpha1.JobStatus{}
+	if na == nil {
+		return r.reconcileNetworkAttachmentCreation(ctx, bareMetalInstance, attachment, key)
 	}
 
-	result, err := provisioning.RunProvisioningLifecycle(
-		ctx, r.NetworkingProvider, bareMetalInstance,
-		&provisioning.State{
-			Jobs:                 &bareMetalInstance.Status.NetworkingJobs,
-			DesiredConfigVersion: desiredVersion,
-		},
-		provisioning.DefaultMaxJobHistory, r.ProvisionPollIntervalDuration,
-		&provisioning.PollCallbacks{
-			OnFailed: func(message string) {
-				bareMetalInstance.SetStatusCondition(
-					v1alpha1.HostConditionNetworkAttachmentsReady,
-					metav1.ConditionFalse,
-					v1alpha1.HostConditionReasonTemplateFailed,
-					message,
-				)
-			},
-			OnSuccess: func(_ provisioning.ProvisionStatus) {
-				bareMetalInstance.SetStatusCondition(
-					v1alpha1.HostConditionNetworkAttachmentsReady,
-					metav1.ConditionTrue,
-					"Succeeded",
-					"All network attachments provisioned",
-				)
-			},
-		},
-		func() bool {
-			return provisioning.CheckAPIServerForNonTerminalProvisionJob(
-				ctx, r.apiReaderOrClient(), client.ObjectKeyFromObject(bareMetalInstance), &v1alpha1.BareMetalInstance{},
-				func(obj client.Object) []opv1alpha1.JobStatus {
-					return obj.(*v1alpha1.BareMetalInstance).Status.NetworkingJobs
-				},
-			)
-		},
-		func() error {
-			return r.updateStatusWithRetry(ctx, client.ObjectKeyFromObject(bareMetalInstance), bareMetalInstance.Status)
-		},
-	)
-	if err != nil {
-		return result, err
-	}
-
-	if result.RequeueAfter > 0 {
-		netCond := bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionNetworkAttachmentsReady)
-		if netCond == nil || netCond.Reason != v1alpha1.HostConditionReasonTemplateFailed {
-			bareMetalInstance.SetStatusCondition(
-				v1alpha1.HostConditionNetworkAttachmentsReady,
-				metav1.ConditionFalse,
-				v1alpha1.HostConditionReasonProgressing,
-				"Network attachment provisioning in progress",
-			)
+	// Mirror the selected port identity from the existing NetworkAttachment into
+	// status without changing the NetworkAttachment.
+	if status := networkAttachmentStatusFor(bareMetalInstance, attachment.SubnetRef); status != nil && status.MACAddress == "" {
+		mac, err := normalizeMAC(na.Spec.Interface.MACAddress)
+		if err != nil {
+			return ctrl.Result{}, fmt.Errorf("existing NetworkAttachment %s has invalid interface MAC: %w", key.Name, err)
 		}
+		status.MACAddress = mac
 	}
 
-	return result, nil
+	ready := meta.FindStatusCondition(na.Status.Conditions, opv1alpha1.NetworkConditionReady)
+	switch {
+	case ready != nil && ready.Status == metav1.ConditionTrue:
+		wasReady := bareMetalInstance.IsStatusConditionTrue(v1alpha1.HostConditionNetworkAttachmentsReady)
+		setNetworkAttachmentsReady(bareMetalInstance, metav1.ConditionTrue, "Succeeded", "Network attachment is ready")
+		if !wasReady {
+			r.recordBMIEvent(bareMetalInstance, corev1.EventTypeNormal, "NetworkAttached", "Network attachment is ready")
+		}
+		return ctrl.Result{}, nil
+	case ready != nil && ready.Reason == opv1alpha1.ReasonFailed:
+		previous := bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionNetworkAttachmentsReady)
+		alreadyReported := previous != nil && previous.Reason == v1alpha1.HostConditionReasonNetworkAttachmentFailed
+		setNetworkAttachmentsReady(bareMetalInstance, metav1.ConditionFalse, v1alpha1.HostConditionReasonNetworkAttachmentFailed, ready.Message)
+		if !alreadyReported {
+			r.recordBMIEvent(bareMetalInstance, corev1.EventTypeWarning,
+				v1alpha1.HostConditionReasonNetworkAttachmentFailed, ready.Message)
+		}
+		return ctrl.Result{}, nil
+	default:
+		message := "Waiting for the network attachment"
+		if ready != nil && ready.Message != "" {
+			message = ready.Message
+		}
+		setNetworkAttachmentsReady(bareMetalInstance, metav1.ConditionFalse, v1alpha1.HostConditionReasonProgressing, message)
+		return ctrl.Result{RequeueAfter: r.ProvisionPollIntervalDuration}, nil
+	}
 }
 
+func (r *BareMetalInstanceReconciler) reconcileNetworkAttachmentCreation(
+	ctx context.Context,
+	bmi *v1alpha1.BareMetalInstance,
+	attachment *v1alpha1.BareMetalNetworkAttachment,
+	key client.ObjectKey,
+) (ctrl.Result, error) {
+	tenant := bmi.Annotations[tenantAnnotation]
+	if tenant == "" {
+		setNetworkAttachmentsReady(bmi, metav1.ConditionFalse, v1alpha1.HostConditionReasonTemplateFailed,
+			fmt.Sprintf("the BareMetalInstance has no %s annotation", tenantAnnotation))
+		return ctrl.Result{}, nil
+	}
+	status := networkAttachmentStatusFor(bmi, attachment.SubnetRef)
+	if status == nil {
+		return ctrl.Result{}, fmt.Errorf("network attachment status for subnet %s was not initialized", attachment.SubnetRef)
+	}
+	if status.MACAddress == "" {
+		mac, err := r.selectedPortMAC(ctx, bmi, attachment.Interface)
+		if errors.Is(err, errSelectedPortMACUnavailable) {
+			return r.failSelectedPortMAC(bmi, err.Error())
+		}
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		// Record the MAC on the in-memory status, then Create in this same pass.
+		status.MACAddress = mac
+	}
+	ready := bmi.GetStatusCondition(v1alpha1.HostConditionNetworkAttachmentsReady)
+	if ready != nil && ready.Reason == v1alpha1.HostConditionReasonNetworkAttachmentFailed &&
+		ready.ObservedGeneration == bmi.Generation {
+		return ctrl.Result{}, nil
+	}
+	na := &opv1alpha1.NetworkAttachment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        key.Name,
+			Namespace:   key.Namespace,
+			Annotations: map[string]string{tenantAnnotation: tenant},
+		},
+		Spec: opv1alpha1.NetworkAttachmentSpec{
+			Target: opv1alpha1.NetworkAttachmentTarget{
+				Kind: opv1alpha1.NetworkAttachmentTargetBareMetalInstance,
+				ID:   bmi.Labels[bareMetalInstanceIDLabel],
+			},
+			Subnet: attachment.SubnetRef,
+			Interface: opv1alpha1.NetworkAttachmentInterface{
+				Type:       opv1alpha1.NetworkInterfacePhysical,
+				Name:       attachment.Interface,
+				MACAddress: status.MACAddress,
+			},
+			SecurityGroups: attachment.SecurityGroupRefs,
+		},
+	}
+	// OwnerReference lets Kubernetes GC remove a late-created orphan after the
+	// BMI is gone. Do not put BMF's finalizer on the NA: that finalizer is what
+	// stuck orphans when BMI networking ownership had already been released.
+	if err := controllerutil.SetControllerReference(bmi, na, r.Scheme); err != nil {
+		return ctrl.Result{}, fmt.Errorf("set NetworkAttachment owner reference: %w", err)
+	}
+	if err := r.Create(ctx, na); err != nil && !apierrors.IsAlreadyExists(err) {
+		if apierrors.IsBadRequest(err) || apierrors.IsInvalid(err) {
+			logf.FromContext(ctx).Error(err, "NetworkAttachment create was rejected", "networkAttachment", key.Name)
+			setNetworkAttachmentCreateRejected(bmi)
+			r.recordBMIEvent(bmi, corev1.EventTypeWarning,
+				v1alpha1.HostConditionReasonNetworkAttachmentFailed, networkAttachmentCreateRejectedMessage)
+			return ctrl.Result{}, nil
+		}
+		if apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err) {
+			logf.FromContext(ctx).Error(err, "NetworkAttachment create authorization failed", "networkAttachment", key.Name)
+			setNetworkAttachmentsReady(bmi, metav1.ConditionFalse, v1alpha1.HostConditionReasonProgressing,
+				"Waiting for NetworkAttachment create authorization")
+			return ctrl.Result{RequeueAfter: networkRetryInterval}, nil
+		}
+		return ctrl.Result{}, fmt.Errorf("create NetworkAttachment %s: %w", key.Name, err)
+	}
+	logf.FromContext(ctx).Info("Created NetworkAttachment", "networkAttachment", key.Name)
+	setNetworkAttachmentsReady(bmi, metav1.ConditionFalse, v1alpha1.HostConditionReasonProgressing,
+		"Waiting for the network attachment")
+	return ctrl.Result{RequeueAfter: r.ProvisionPollIntervalDuration}, nil
+}
+
+func setNetworkAttachmentCreateRejected(bmi *v1alpha1.BareMetalInstance) {
+	setNetworkAttachmentsReady(bmi, metav1.ConditionFalse, v1alpha1.HostConditionReasonNetworkAttachmentFailed,
+		networkAttachmentCreateRejectedMessage)
+	if condition := bmi.GetStatusCondition(v1alpha1.HostConditionNetworkAttachmentsReady); condition != nil {
+		condition.ObservedGeneration = bmi.Generation
+	}
+}
+
+// failSelectedPortMAC leaves the assigned host in place and records a terminal
+// failure so operators can identify the host that needs its inventory fixed.
+func (r *BareMetalInstanceReconciler) failSelectedPortMAC(
+	bmi *v1alpha1.BareMetalInstance, diagnostic string,
+) (ctrl.Result, error) {
+	bmi.Status.Phase = v1alpha1.BareMetalInstancePhaseFailed
+	bmi.SetStatusCondition(v1alpha1.HostConditionAllocated, metav1.ConditionFalse,
+		v1alpha1.HostConditionReasonSelectedPortMACUnavailable, diagnostic)
+	r.recordBMIEvent(bmi, corev1.EventTypeWarning,
+		v1alpha1.HostConditionReasonSelectedPortMACUnavailable, diagnostic)
+	return ctrl.Result{}, nil
+}
+
+// reconcileNetworkingDeletion deletes the attachment observed this pass and
+// waits until it is gone. NotFound finishes BMI network ownership. Late
+// orphans are GC'd via the BMI ownerReference once the BMI is removed; the
+// NetworkAttachment controller must not fabric-apply against a deleting or
+// missing BMI.
 func (r *BareMetalInstanceReconciler) reconcileNetworkingDeletion(
 	ctx context.Context,
 	bareMetalInstance *v1alpha1.BareMetalInstance,
+	observedAttachment *opv1alpha1.NetworkAttachment,
 ) (ctrl.Result, bool, error) {
 	log := logf.FromContext(ctx)
 
@@ -149,46 +383,40 @@ func (r *BareMetalInstanceReconciler) reconcileNetworkingDeletion(
 		return ctrl.Result{}, true, nil
 	}
 
-	if r.NetworkingProvider == nil || len(bareMetalInstance.Spec.NetworkAttachments) == 0 {
-		controllerutil.RemoveFinalizer(bareMetalInstance, BareMetalInstanceNetworkingFinalizer)
-		if err := r.Update(ctx, bareMetalInstance); err != nil {
-			return ctrl.Result{}, false, err
+	if observedAttachment == nil {
+		return r.removeNetworkingFinalizer(ctx, bareMetalInstance)
+	}
+
+	key := client.ObjectKeyFromObject(observedAttachment)
+	na := observedAttachment
+	if na.DeletionTimestamp.IsZero() {
+		log.Info("Deleting NetworkAttachment", "networkAttachment", key.Name)
+		if err := r.Delete(ctx, na); err != nil && !apierrors.IsNotFound(err) {
+			return ctrl.Result{}, false, fmt.Errorf("delete NetworkAttachment %s: %w", key.Name, err)
 		}
-		return ctrl.Result{}, true, nil
+	} else if controllerutil.ContainsFinalizer(na, BareMetalInstanceNetworkingFinalizer) {
+		// Legacy NAs created with a BMF finalizer: release it so the object can
+		// disappear after (or without) the networking controller's finalizer.
+		base := na.DeepCopy()
+		controllerutil.RemoveFinalizer(na, BareMetalInstanceNetworkingFinalizer)
+		if err := r.Patch(ctx, na, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil &&
+			!apierrors.IsNotFound(err) {
+			return ctrl.Result{}, false, fmt.Errorf("remove finalizer from NetworkAttachment %s: %w", key.Name, err)
+		}
 	}
+	setNetworkAttachmentsReady(bareMetalInstance, metav1.ConditionFalse,
+		v1alpha1.HostConditionReasonNetworkDetaching, networkAttachmentCleanupMessage)
+	return ctrl.Result{RequeueAfter: networkRetryInterval}, false, nil
+}
 
-	log.Info("Deprovisioning network attachments")
-
-	if bareMetalInstance.Status.NetworkingJobs == nil {
-		bareMetalInstance.Status.NetworkingJobs = []opv1alpha1.JobStatus{}
-	}
-
-	result, done, err := provisioning.RunDeprovisioningLifecycle(
-		ctx, r.NetworkingProvider, bareMetalInstance,
-		&bareMetalInstance.Status.NetworkingJobs,
-		provisioning.DefaultMaxJobHistory, r.ProvisionPollIntervalDuration,
-	)
-	// Persist NetworkingJobs changes made by RunDeprovisioningLifecycle.
-	// The CRD has a status subresource, so r.Update does not write status fields.
-	if statusErr := r.Status().Update(ctx, bareMetalInstance); statusErr != nil {
-		return ctrl.Result{}, false, statusErr
-	}
-	// DeprovisionSkipped: no deprovision template configured — treat as done.
-	if !done && result.IsZero() && err == nil {
-		done = true
-	}
-	if err != nil {
-		return result, false, err
-	}
-	if !done {
-		return result, false, nil
-	}
-
+// removeNetworkingFinalizer completes network cleanup of a BareMetalInstance.
+func (r *BareMetalInstanceReconciler) removeNetworkingFinalizer(
+	ctx context.Context, bareMetalInstance *v1alpha1.BareMetalInstance,
+) (ctrl.Result, bool, error) {
 	controllerutil.RemoveFinalizer(bareMetalInstance, BareMetalInstanceNetworkingFinalizer)
 	if err := r.Update(ctx, bareMetalInstance); err != nil {
 		return ctrl.Result{}, false, err
 	}
-
-	log.Info("Network attachment deprovisioning completed")
+	logf.FromContext(ctx).Info("Network attachment cleanup completed")
 	return ctrl.Result{}, true, nil
 }

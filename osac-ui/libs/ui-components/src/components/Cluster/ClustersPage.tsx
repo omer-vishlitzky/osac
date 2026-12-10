@@ -14,13 +14,10 @@ import {
   ToolbarItem,
 } from '@patternfly/react-core';
 
-import { type Cluster, type ClusterVersion, Clusters } from '@osac/types';
+import { type Cluster, type ClusterVersion, ClusterVersions, Clusters } from '@osac/types';
 import { type CelFilter } from '@osac/ui-components/api/cel';
-import { useClusters } from '@osac/ui-components/api/v1/cluster';
-import {
-  CLUSTER_VERSION_ALL_STATES_LIST_FILTER,
-  useClusterVersions,
-} from '@osac/ui-components/api/v1/cluster-versions';
+import { useListAllResources, useListResource } from '@osac/ui-components/api/use-resource';
+import { CLUSTER_VERSION_ALL_STATES_LIST_FILTER } from '@osac/ui-components/api/v1/cluster-versions';
 import { buildClusterListFilter } from '@osac/ui-components/components/Cluster/ListPage/cluster-list-filter';
 import ClusterCard from '@osac/ui-components/components/Cluster/ListPage/ClusterCard';
 import ClusterStatusFilter from '@osac/ui-components/components/Cluster/ListPage/ClusterStatusFilter';
@@ -37,6 +34,7 @@ import {
   useArrayPageFilter,
   usePageFilter,
 } from '@osac/ui-components/hooks/use-page-filter';
+import { useProjectFilterQuery } from '@osac/ui-components/hooks/use-project-filter-query';
 import { PROJECT_FILTER_PARAM, useSession } from '@osac/ui-components/hooks/use-session';
 import { useViewType } from '@osac/ui-components/hooks/use-view-type';
 import { useTranslation } from '@osac/ui-components/hooks/useTranslation';
@@ -62,50 +60,75 @@ export const ClustersPage = () => {
   );
   const [viewType] = useViewType(CLUSTERS_LIST_VIEW_KEY);
   const [searchResetKey, setSearchResetKey] = useState(0);
+  const hasVersionFilter = versionFilterParams.length > 0;
+
+  const {
+    data: clusterVersionReply,
+    error: versionLoadError,
+    isLoading: versionsLoading,
+  } = useListAllResources(ClusterVersions, CLUSTER_VERSION_ALL_STATES_LIST_FILTER);
+  const clusterVersions = useMemo(() => clusterVersionReply?.items ?? [], [clusterVersionReply]);
+  const observedVersions = useMemo(() => {
+    if (!hasVersionFilter) {
+      return undefined;
+    }
+    const versions: string[] = [];
+    for (const name of versionFilterParams) {
+      const version = clusterVersions.find((item) => item.metadata?.name === name)?.spec?.version;
+      if (version) {
+        versions.push(version);
+      }
+    }
+    return versions;
+  }, [clusterVersions, hasVersionFilter, versionFilterParams]);
+
+  const projectFilter = useProjectFilterQuery<Cluster>();
 
   const listFilter = useMemo(
     (): CelFilter<Cluster> | undefined =>
-      buildClusterListFilter({
+      buildClusterListFilter(projectFilter, {
         search,
         status: statusFilter,
-        versionNames: versionFilterParams,
+        observedVersions,
       }),
-    [versionFilterParams, search, statusFilter],
+    [observedVersions, search, statusFilter, projectFilter],
   );
 
-  const { clusters, totalItems, isLoading: clustersLoading, error } = useClusters(listFilter);
+  const {
+    data,
+    isLoading: clustersLoading,
+    isPlaceholderData,
+    error: clusterError,
+  } = useListResource(Clusters, { filter: listFilter });
 
-  const { data: clusterVersions = [], error: versionLoadError } = useClusterVersions({
-    filter: CLUSTER_VERSION_ALL_STATES_LIST_FILTER,
-    limit: 1000,
-  });
+  const clusters = data?.items ?? [];
+  const pageError = clusterError || (hasVersionFilter ? versionLoadError : undefined);
+  const pageLoading = clustersLoading || isPlaceholderData || (hasVersionFilter && versionsLoading);
 
-  const clusterVersionById = useMemo(() => {
-    const versionsById = new Map<string, ClusterVersion>();
+  const clusterVersionBySemver = useMemo(() => {
+    const versionsBySemver = new Map<string, ClusterVersion>();
     for (const clusterVersion of clusterVersions) {
-      const id = clusterVersion.id;
-      if (id) {
-        versionsById.set(id, clusterVersion);
+      const semver = clusterVersion.spec?.version;
+      if (semver) {
+        versionsBySemver.set(semver, clusterVersion);
       }
     }
-    return versionsById;
+    return versionsBySemver;
   }, [clusterVersions]);
 
   const resolveClusterVersion = useCallback(
     (cluster: Cluster): ClusterVersion | undefined => {
-      const versionRef = cluster.spec?.version;
-      if (!versionRef?.id) {
+      const observedVersion = cluster.status?.observedVersion;
+      if (!observedVersion) {
         return undefined;
       }
-      return clusterVersionById.get(versionRef.id);
+      return clusterVersionBySemver.get(observedVersion);
     },
-    [clusterVersionById],
+    [clusterVersionBySemver],
   );
 
-  const isFiltered = Boolean(
-    search || projects.length || statusFilter || versionFilterParams.length > 0,
-  );
-  const showEmptyState = !clustersLoading && !error && clusters.length === 0;
+  const isFiltered = Boolean(search || projects.length || statusFilter || hasVersionFilter);
+  const showEmptyState = !pageLoading && !pageError && clusters.length === 0;
 
   const clearAllFilters = () => {
     setProjects([]);
@@ -125,36 +148,26 @@ export const ClustersPage = () => {
     });
   };
 
-  const emptyState =
-    totalItems === 0 && !isFiltered ? (
-      <EmptyState titleText={t('No clusters found')} headingLevel="h2">
-        <EmptyStateBody>
-          {t('No clusters are provisioned for your organization yet.')}
-        </EmptyStateBody>
-      </EmptyState>
-    ) : (
-      <EmptyState titleText={t('No clusters match your filters')} headingLevel="h2">
-        <EmptyStateBody>
-          {t('Try a different project, status, cluster version, or search term.')}{' '}
-          <Button variant="link" isInline onClick={clearAllFilters}>
-            {t('Clear all filters')}
-          </Button>
-        </EmptyStateBody>
-      </EmptyState>
-    );
-
-  const filteredText = !isFiltered
-    ? t('{{count}} cluster', { count: totalItems })
-    : t('{{shown}} of {{count}} cluster', {
-        shown: clusters.length,
-        count: totalItems,
-      });
+  const emptyState = !isFiltered ? (
+    <EmptyState titleText={t('No clusters found')} headingLevel="h2">
+      <EmptyStateBody>{t('No clusters are provisioned for your organization yet.')}</EmptyStateBody>
+    </EmptyState>
+  ) : (
+    <EmptyState titleText={t('No clusters match your filters')} headingLevel="h2">
+      <EmptyStateBody>
+        {t('Try a different project, status, cluster version, or search term.')}{' '}
+        <Button variant="link" isInline onClick={clearAllFilters}>
+          {t('Clear all filters')}
+        </Button>
+      </EmptyStateBody>
+    </EmptyState>
+  );
 
   return (
     <ListPage
       title={t('Clusters')}
       description={t('OpenShift clusters provisioned for your organization.')}
-      error={error}
+      error={pageError}
       actions={
         <CreateButton service={Clusters} to="/clusters/create">
           {t('Create cluster')}
@@ -164,11 +177,8 @@ export const ClustersPage = () => {
       <Stack hasGutter>
         <StackItem>
           <ListPageToolbar
-            filteredText={
-              !clustersLoading && !error && clusters.length > 0 ? filteredText : undefined
-            }
             isFiltered={isFiltered}
-            onClearAllFilters={clearAllFilters}
+            onClearAllFilters={showEmptyState ? undefined : clearAllFilters}
           >
             <Toolbar>
               <ToolbarContent>
@@ -209,7 +219,7 @@ export const ClustersPage = () => {
           </ListPageToolbar>
         </StackItem>
         <StackItem>
-          <ListPageBody isLoading={clustersLoading} error={error}>
+          <ListPageBody isLoading={pageLoading} error={pageError}>
             {showEmptyState ? (
               emptyState
             ) : viewType === 'cards' ? (

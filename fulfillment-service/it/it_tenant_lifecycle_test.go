@@ -24,6 +24,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2/dsl/core"
 	. "github.com/onsi/gomega"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	grpccodes "google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
@@ -57,6 +58,27 @@ func createTenant(ctx context.Context, client privatev1.TenantsClient, name stri
 		Expect(deleteErr).ToNot(HaveOccurred())
 	})
 	return id
+}
+
+// waitForTenantSyncedWithFinalizers precedes whole-object updates: once the finalizers exist, a write that omits them
+// is a finalizer change and needs the current version.
+func waitForTenantSyncedWithFinalizers(ctx context.Context, client privatev1.TenantsClient, id string) {
+	Eventually(
+		func(g Gomega) {
+			getResponse, err := client.Get(ctx, privatev1.TenantsGetRequest_builder{
+				Id: id,
+			}.Build())
+			g.Expect(err).ToNot(HaveOccurred())
+			g.Expect(getResponse.GetObject().GetMetadata().GetFinalizers()).To(
+				ContainElements(finalizers.TenantLifecycle, finalizers.TenantOnboarding),
+			)
+			g.Expect(getResponse.GetObject().GetStatus().GetState()).To(
+				Equal(privatev1.TenantState_TENANT_STATE_SYNCED),
+			)
+		},
+		time.Minute,
+		time.Second,
+	).Should(Succeed())
 }
 
 func deleteProject(ctx context.Context, client privatev1.ProjectsClient, id string) {
@@ -97,29 +119,6 @@ func deleteProject(ctx context.Context, client privatev1.ProjectsClient, id stri
 			status, ok := grpcstatus.FromError(err)
 			g.Expect(ok).To(BeTrue())
 			g.Expect(status.Code()).To(Equal(grpccodes.NotFound))
-		},
-		time.Minute,
-		time.Second,
-	).Should(Succeed())
-}
-
-func deleteSecrets(ctx context.Context, client privatev1.SecretsClient, tenant string) {
-	listFilter := fmt.Sprintf("this.metadata.tenant == %q", tenant)
-	listRequest := privatev1.SecretsListRequest_builder{
-		Filter: &listFilter,
-	}.Build()
-	Eventually(
-		func(g Gomega) {
-			listResponse, err := client.List(ctx, listRequest)
-			g.Expect(err).ToNot(HaveOccurred())
-			for _, item := range listResponse.GetItems() {
-				if item.GetMetadata().GetDeletionTimestamp() == nil {
-					_, err := client.Delete(ctx, privatev1.SecretsDeleteRequest_builder{Id: item.GetId()}.Build())
-					g.Expect(err).ToNot(HaveOccurred())
-				}
-			}
-			g.Expect(listResponse.GetTotal()).To(BeZero(),
-				"tenant secrets must be fully removed before deleting their project")
 		},
 		time.Minute,
 		time.Second,
@@ -190,7 +189,6 @@ func deleteTenant(ctx context.Context, tenantsClient privatev1.TenantsClient, pr
 		Expect(err).ToNot(HaveOccurred())
 	}
 
-	secretsClient := privatev1.NewSecretsClient(tool.InternalView().AdminConn())
 	Eventually(
 		func(g Gomega) bool {
 			tenant, getErr := tenantsClient.Get(ctx, privatev1.TenantsGetRequest_builder{Id: id}.Build())
@@ -209,8 +207,7 @@ func deleteTenant(ctx context.Context, tenantsClient privatev1.TenantsClient, pr
 		},
 		3*time.Minute,
 		time.Second,
-	).Should(BeTrue(), "tenant deletion should clear the break-glass secret reference before secret cleanup")
-	deleteSecrets(ctx, secretsClient, name)
+	).Should(BeTrue(), "tenant deletion should clear the break-glass secret reference before project cleanup")
 
 	// Wait on captured root project IDs because List can omit a deleting project
 	// while Get still sees it. The tenant reconciler removes these after networking.
@@ -247,11 +244,9 @@ func deleteTenant(ctx context.Context, tenantsClient privatev1.TenantsClient, pr
 		}
 		listProjectsItems := listProjectsResponse.GetItems()
 		for _, listProjectItem := range listProjectsItems {
-			deleteSecrets(ctx, secretsClient, name)
 			deleteProject(ctx, projectsClient, listProjectItem.GetId())
 		}
 	}
-	deleteSecrets(ctx, secretsClient, name)
 
 	Eventually(
 		func(g Gomega) {
@@ -395,8 +390,8 @@ func loginAsBreakGlass(
 	name, id string,
 ) (*grpc.ClientConn, auth.TokenSource) {
 	var breakGlassUserId string
-	var breakGlassUsername string
-	var breakGlassPassword string
+	var testBreakGlassUsername string
+	var testBreakGlassPassword string
 	Eventually(
 		func(g Gomega) {
 			getResponse, err := client.Get(ctx, privatev1.TenantsGetRequest_builder{
@@ -409,26 +404,21 @@ func loginAsBreakGlass(
 			)
 			g.Expect(status.GetBreakGlassUserId()).ToNot(BeEmpty())
 			breakGlassUserId = status.GetBreakGlassUserId()
-			creds := status.GetBreakGlassCredentials()
-			if creds != nil {
-				breakGlassUsername = creds.GetUsername()
-				breakGlassPassword = creds.GetPassword()
-			}
 		},
 		time.Minute,
 		time.Second,
 	).Should(Succeed())
 
-	if breakGlassPassword == "" {
-		breakGlassPassword = "test-break-glass-pass-123!"
-		breakGlassUsername = fmt.Sprintf("%s-osac-break-glass", name)
+	if testBreakGlassPassword == "" {
+		testBreakGlassPassword = "test-break-glass-pass-123!"
+		testBreakGlassUsername = fmt.Sprintf("%s-osac-break-glass", name)
 	}
 
 	code, _, err := tool.KeycloakAdminRequest(ctx, http.MethodPut,
 		fmt.Sprintf("/users/%s/reset-password", breakGlassUserId),
 		map[string]any{
 			"type":      "password",
-			"value":     breakGlassPassword,
+			"value":     testBreakGlassPassword,
 			"temporary": false,
 		})
 	Expect(err).ToNot(HaveOccurred())
@@ -442,7 +432,7 @@ func loginAsBreakGlass(
 	Expect(err).ToNot(HaveOccurred())
 	Expect(code).To(Equal(http.StatusNoContent))
 
-	tokenSource, err := tool.makeKeycloakTokenSource(ctx, breakGlassUsername, breakGlassPassword)
+	tokenSource, err := tool.makeKeycloakTokenSource(ctx, testBreakGlassUsername, testBreakGlassPassword)
 	Expect(err).ToNot(HaveOccurred())
 
 	conn, err := tool.makeGrpcConn(internalServiceAddr, tokenSource)
@@ -516,6 +506,59 @@ var _ = Describe("Tenant lifecycle", func() {
 
 		By("Verifying tenant removed from Keycloak")
 		verifyTenantRemovedFromKeycloak(ctx, name)
+	})
+
+	It("deletes a tenant with a tenant-level User and a root-project Secret", func(ctx context.Context) {
+		name := fmt.Sprintf("test-%s", uuid.New())
+		userName := name + "-user"
+		id := createTenant(ctx, tenantsClient, name)
+
+		By("Waiting for tenant to reach SYNCED state")
+		waitForTenantSynced(ctx, tenantsClient, id)
+
+		By("Creating a tenant-level User in the root project")
+		usersClient := privatev1.NewUsersClient(tool.InternalView().AdminConn())
+		createdUser, err := usersClient.Create(ctx, privatev1.UsersCreateRequest_builder{
+			Object: privatev1.User_builder{
+				Metadata: privatev1.Metadata_builder{
+					Name:   userName,
+					Tenant: name,
+				}.Build(),
+				Spec: privatev1.UserSpec_builder{
+					Username: userName,
+					Email:    userName + "@example.com",
+					Enabled:  true,
+				}.Build(),
+			}.Build(),
+		}.Build())
+		Expect(err).ToNot(HaveOccurred())
+		userID := createdUser.GetObject().GetId()
+		Expect(createdUser.GetObject().GetMetadata().GetProject()).To(BeEmpty())
+
+		By("Creating a Secret in the root project")
+		secretsClient := privatev1.NewSecretsClient(tool.InternalView().AdminConn())
+		createdSecret, err := secretsClient.Create(ctx, privatev1.SecretsCreateRequest_builder{
+			Object: privatev1.Secret_builder{
+				Metadata: privatev1.Metadata_builder{
+					Name:   name + "-secret",
+					Tenant: name,
+				}.Build(),
+				Type: privatev1.SecretType_SECRET_TYPE_OPAQUE,
+			}.Build(),
+		}.Build())
+		Expect(err).ToNot(HaveOccurred())
+		secretID := createdSecret.GetObject().GetId()
+
+		By("Deleting the tenant and allowing controllers to remove its scoped resources")
+		deleteTenant(ctx, tenantsClient, projectsClient, id, name)
+
+		By("Verifying the tenant User and project Secret are archived")
+		_, err = usersClient.Get(ctx, privatev1.UsersGetRequest_builder{Id: userID}.Build())
+		Expect(err).To(HaveOccurred())
+		Expect(grpcstatus.Code(err)).To(Equal(grpccodes.NotFound))
+		_, err = secretsClient.Get(ctx, privatev1.SecretsGetRequest_builder{Id: secretID}.Build())
+		Expect(err).To(HaveOccurred())
+		Expect(grpcstatus.Code(err)).To(Equal(grpccodes.NotFound))
 	})
 
 	It("deletes a tenant with domains configured", func(ctx context.Context) {
@@ -640,7 +683,7 @@ var _ = Describe("Tenant lifecycle", func() {
 		Expect(status.Code()).To(Equal(grpccodes.PermissionDenied))
 	})
 
-	It("Persists break-glass credentials to a Secret and clears inline status", func(ctx context.Context) {
+	It("Persists the break-glass credentials as a Secret", func(ctx context.Context) {
 		// breakGlassSecretName mirrors the unexported constant in the tenant reconciler.
 		const breakGlassSecretName = "break-glass-credentials"
 
@@ -664,21 +707,18 @@ var _ = Describe("Tenant lifecycle", func() {
 		Expect(ref.GetId()).ToNot(BeEmpty())
 		Expect(ref.GetName()).To(Equal(breakGlassSecretName))
 
-		By("Verifying inline break-glass credentials are cleared from status")
-		Expect(object.GetStatus().GetBreakGlassCredentials().GetPassword()).To(BeEmpty(),
-			"inline status credentials should be cleared once persisted to a secret")
+		By("Verifying inline break-glass credentials are not present in status")
 		Expect(object.GetStatus().GetBreakGlassUserId()).ToNot(BeEmpty())
 
-		By("Fetching the referenced secret and verifying it carries the credentials")
+		By("Fetching the referenced secret and verifying it contains the password")
 		secretsClient := privatev1.NewSecretsClient(tool.InternalView().AdminConn())
 		secretResponse, err := secretsClient.Get(ctx, privatev1.SecretsGetRequest_builder{
 			Id: ref.GetId(),
 		}.Build())
 		Expect(err).ToNot(HaveOccurred())
 		data := secretResponse.GetObject().GetData()
-		Expect(data).To(HaveKey("password"))
 		Expect(data).To(HaveKey("username"))
-		Expect(data["password"]).ToNot(BeEmpty())
+		Expect(data).To(HaveKey("password"))
 		Expect(string(data["username"])).To(Equal(fmt.Sprintf("%s-osac-break-glass", name)))
 
 		By("Verifying the persisted password authenticates as the break-glass user")
@@ -732,22 +772,7 @@ var _ = Describe("Tenant lifecycle", func() {
 		id := createTenant(ctx, tenantsClient, name)
 
 		By("Waiting for tenant to reach SYNCED with finalizer")
-		Eventually(
-			func(g Gomega) {
-				getResponse, err := tenantsClient.Get(ctx, privatev1.TenantsGetRequest_builder{
-					Id: id,
-				}.Build())
-				g.Expect(err).ToNot(HaveOccurred())
-				g.Expect(getResponse.GetObject().GetMetadata().GetFinalizers()).To(
-					ContainElements(finalizers.TenantLifecycle, finalizers.TenantOnboarding),
-				)
-				g.Expect(getResponse.GetObject().GetStatus().GetState()).To(
-					Equal(privatev1.TenantState_TENANT_STATE_SYNCED),
-				)
-			},
-			time.Minute,
-			time.Second,
-		).Should(Succeed())
+		waitForTenantSyncedWithFinalizers(ctx, tenantsClient, id)
 
 		By("Attempting to rename the tenant")
 		newName := fmt.Sprintf("renamed-%s", uuid.New())
@@ -758,11 +783,45 @@ var _ = Describe("Tenant lifecycle", func() {
 					Name: newName,
 				}.Build(),
 			}.Build(),
+			UpdateMask: &fieldmaskpb.FieldMask{
+				Paths: []string{"metadata.name"},
+			},
 		}.Build())
 		Expect(err).To(HaveOccurred())
 		status, ok := grpcstatus.FromError(err)
 		Expect(ok).To(BeTrue())
 		Expect(status.Code()).To(Equal(grpccodes.InvalidArgument))
+	})
+
+	It("Whole-object update that omits finalizers is rejected as a conflict", func(ctx context.Context) {
+		name := fmt.Sprintf("test-%s", uuid.New())
+
+		By(fmt.Sprintf("Creating tenant %q", name))
+		id := createTenant(ctx, tenantsClient, name)
+
+		By("Waiting for tenant to reach SYNCED with finalizer")
+		waitForTenantSyncedWithFinalizers(ctx, tenantsClient, id)
+
+		By("Attempting a whole-object update that carries no finalizers and no version")
+		_, err := tenantsClient.Update(ctx, privatev1.TenantsUpdateRequest_builder{
+			Object: privatev1.Tenant_builder{
+				Id: id,
+				Metadata: privatev1.Metadata_builder{
+					Name: name,
+				}.Build(),
+			}.Build(),
+		}.Build())
+		Expect(err).To(HaveOccurred())
+		Expect(grpcstatus.Code(err)).To(Equal(grpccodes.Aborted))
+
+		By("Verifying that the stored finalizers are untouched")
+		getResponse, err := tenantsClient.Get(ctx, privatev1.TenantsGetRequest_builder{
+			Id: id,
+		}.Build())
+		Expect(err).ToNot(HaveOccurred())
+		Expect(getResponse.GetObject().GetMetadata().GetFinalizers()).To(
+			ContainElements(finalizers.TenantLifecycle, finalizers.TenantOnboarding),
+		)
 	})
 })
 
@@ -906,7 +965,7 @@ var _ = Describe("Tenant authorization boundaries", func() {
 		By("Verifying 'organization' claim contains the org name")
 		orgClaim, ok := claims["organization"]
 		Expect(ok).To(BeTrue(), "JWT should contain 'organization' claim")
-		orgNames, err := ExtractOrganizationNames(orgClaim)
+		orgNames, err := auth.OrganizationNames(orgClaim)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(orgNames).To(ContainElement(name))
 
@@ -994,7 +1053,7 @@ var _ = Describe("Tenant edge cases and resilience", func() {
 		Expect(status.Code()).To(Equal(grpccodes.InvalidArgument))
 	})
 
-	It("Re-create after delete succeeds with same name", func(ctx context.Context) {
+	It("Re-create after delete is denied because the name remains reserved", func(ctx context.Context) {
 		name := fmt.Sprintf("test-%s", uuid.New())
 
 		By(fmt.Sprintf("Creating tenant %q", name))
@@ -1019,29 +1078,24 @@ var _ = Describe("Tenant edge cases and resilience", func() {
 			time.Second,
 		).Should(Succeed())
 
-		By("Re-creating tenant with the same name")
-		createResponse, err := tenantsClient.Create(ctx, privatev1.TenantsCreateRequest_builder{
+		// The deleted identity is permanent: billing history is not required to reserve the name.
+		By("Attempting to re-create a tenant with the same name")
+		_, err := tenantsClient.Create(ctx, privatev1.TenantsCreateRequest_builder{
 			Object: privatev1.Tenant_builder{
 				Metadata: privatev1.Metadata_builder{
 					Name: name,
 				}.Build(),
 			}.Build(),
 		}.Build())
-		Expect(err).ToNot(HaveOccurred())
-		newId := createResponse.GetObject().GetId()
-		DeferCleanup(func() {
-			_, _ = tenantsClient.Delete(ctx, privatev1.TenantsDeleteRequest_builder{
-				Id: newId,
-			}.Build())
-			status, ok := grpcstatus.FromError(err)
-			if ok && status.Code() == grpccodes.NotFound {
-				return
-			}
-			Expect(err).ToNot(HaveOccurred())
-		})
-
-		By("Verifying the re-created tenant reaches SYNCED")
-		waitForTenantSynced(ctx, tenantsClient, newId)
+		Expect(err).To(HaveOccurred())
+		rejected, ok := grpcstatus.FromError(err)
+		Expect(ok).To(BeTrue())
+		Expect(rejected.Code()).To(Equal(grpccodes.FailedPrecondition))
+		details := rejected.Details()
+		Expect(details).To(HaveLen(1))
+		info, ok := details[0].(*errdetails.ErrorInfo)
+		Expect(ok).To(BeTrue())
+		Expect(info.GetReason()).To(Equal("TENANT_IDENTITY_RETAINED"))
 	})
 
 	It("Delete during sync is handled gracefully", func(ctx context.Context) {

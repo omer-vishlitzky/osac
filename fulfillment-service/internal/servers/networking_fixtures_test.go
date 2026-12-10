@@ -18,8 +18,10 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	. "github.com/onsi/gomega"
+	"go.uber.org/mock/gomock"
 
 	"github.com/osac-project/osac/fulfillment-service/internal/auth"
 	"github.com/osac-project/osac/fulfillment-service/internal/database/dao"
@@ -38,9 +40,21 @@ func fixtureDAO[O dao.Object]() *dao.GenericDAO[O] {
 	return result
 }
 
+// newAdminTenancy returns tenancy logic for a caller that can assign every tenant, such as an admin. As with the
+// real tenancy logic, its default tenant is the shared tenant.
+func newAdminTenancy() *auth.MockTenancyLogic {
+	result := auth.NewMockTenancyLogic(ctrl)
+	result.EXPECT().DetermineAssignableTenants(gomock.Any()).Return(auth.AllTenants, nil).AnyTimes()
+	result.EXPECT().DetermineDefaultTenant(gomock.Any()).Return(auth.SharedTenant, nil).AnyTimes()
+	result.EXPECT().DetermineVisibility(gomock.Any()).Return(auth.TotalVisibility(), nil).AnyTimes()
+	return result
+}
+
 // controllerContext returns the suite context as seen by the fulfillment controller service account.
-func controllerContext() context.Context {
-	return auth.ContextWithSubject(ctx, &auth.Subject{User: "service-account-osac-controller"})
+func controllerContext(ctx context.Context) context.Context {
+	const username = "service-account-osac-controller"
+	ctx = auth.ContextWithSubject(ctx, &auth.Subject{User: username})
+	return auth.ContextWithToken(ctx, &jwt.Token{Claims: jwt.MapClaims{"preferred_username": username, "azp": "osac-controller"}})
 }
 
 // fixtureAddressPlan is the default address plan: shares 12/16, 2/16 and 2/16, so the prefix limit is /25.
@@ -101,9 +115,15 @@ func seedVirtualNetwork(tenant, cidr string, state privatev1.VirtualNetworkState
 	return response.GetObject()
 }
 
-// seedSubnet creates a Subnet of a VirtualNetwork in the given state.
+// seedSubnet creates a Subnet of a VirtualNetwork in the given state, in the tenant's default project.
 func seedSubnet(vn *privatev1.VirtualNetwork, name, cidr string, state privatev1.SubnetState,
 	labels map[string]string) *privatev1.Subnet {
+	return seedSubnetInProject("", vn, name, cidr, state, labels)
+}
+
+// seedSubnetInProject creates a Subnet of a VirtualNetwork in the given project and state.
+func seedSubnetInProject(project string, vn *privatev1.VirtualNetwork, name, cidr string,
+	state privatev1.SubnetState, labels map[string]string) *privatev1.Subnet {
 	if name == "" {
 		name = fmt.Sprintf("subnet-%s", uuid.NewString()[:8])
 	}
@@ -111,6 +131,7 @@ func seedSubnet(vn *privatev1.VirtualNetwork, name, cidr string, state privatev1
 		Metadata: privatev1.Metadata_builder{
 			Name:        name,
 			Tenant:      vn.GetMetadata().GetTenant(),
+			Project:     project,
 			Labels:      labels,
 			Annotations: map[string]string{"osac.openshift.io/owner-reference": vn.GetId()},
 		}.Build(),
@@ -127,9 +148,15 @@ func seedSubnet(vn *privatev1.VirtualNetwork, name, cidr string, state privatev1
 	return response.GetObject()
 }
 
-// seedSecurityGroup creates a SecurityGroup of a VirtualNetwork in the given state.
+// seedSecurityGroup creates a SecurityGroup of a VirtualNetwork in the given state, in the tenant's default project.
 func seedSecurityGroup(vn *privatev1.VirtualNetwork, name string, state privatev1.SecurityGroupState,
 	labels map[string]string) *privatev1.SecurityGroup {
+	return seedSecurityGroupInProject("", vn, name, state, labels)
+}
+
+// seedSecurityGroupInProject creates a SecurityGroup of a VirtualNetwork in the given project and state.
+func seedSecurityGroupInProject(project string, vn *privatev1.VirtualNetwork, name string,
+	state privatev1.SecurityGroupState, labels map[string]string) *privatev1.SecurityGroup {
 	if name == "" {
 		name = fmt.Sprintf("sg-%s", uuid.NewString()[:8])
 	}
@@ -137,6 +164,7 @@ func seedSecurityGroup(vn *privatev1.VirtualNetwork, name string, state privatev
 		Metadata: privatev1.Metadata_builder{
 			Name:        name,
 			Tenant:      vn.GetMetadata().GetTenant(),
+			Project:     project,
 			Labels:      labels,
 			Annotations: map[string]string{"osac.openshift.io/owner-reference": vn.GetId()},
 		}.Build(),
@@ -241,6 +269,24 @@ func seedReadyDefaultNetworking(tenant string, capacity int64) defaultNetworking
 		markDefaultNetworkingReady(tenant)
 	}
 	return seedReadyDefaultNetworkingIDs(tenant, result, vn)
+}
+
+// seedReadyDefaultNetworkingWithNAT adds a READY NATGateway to the tenant's
+// default VirtualNetwork for Cluster creation tests with provider networking enabled.
+func seedReadyDefaultNetworkingWithNAT(tenant string) defaultNetworkingFixture {
+	result := seedReadyDefaultNetworking(tenant, 0)
+	gateways, err := fixtureDAO[*privatev1.NATGateway]().List().SetFilter(fmt.Sprintf(
+		"this.spec.virtual_network.id == %q", result.virtualNetworkID)).Do(ctx)
+	ExpectWithOffset(1, err).ToNot(HaveOccurred())
+	for _, gateway := range gateways.GetItems() {
+		if !gateway.GetMetadata().HasDeletionTimestamp() &&
+			gateway.GetStatus().GetState() == privatev1.NATGatewayState_NAT_GATEWAY_STATE_READY {
+			result.natGatewayID = gateway.GetId()
+			return result
+		}
+	}
+	result.natGatewayID = seedReadyNATGateway(tenant, result.virtualNetworkID, true)
+	return result
 }
 
 func seedReadyDefaultNetworkingIDs(tenant string, result defaultNetworkingFixture,

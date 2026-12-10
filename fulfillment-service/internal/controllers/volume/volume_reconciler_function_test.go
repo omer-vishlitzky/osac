@@ -23,6 +23,9 @@ import (
 	. "github.com/onsi/gomega"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -61,6 +64,28 @@ func newVolumeCR(id, namespace, name string, deletionTimestamp *metav1.Time) *os
 
 func hasFinalizer(volume *privatev1.Volume) bool {
 	return slices.Contains(volume.GetMetadata().GetFinalizers(), finalizers.Controller)
+}
+
+type inventoryParentClient struct {
+	privatev1.ComputeInstancesClient
+	parent        *privatev1.ComputeInstance
+	err           error
+	calls         int
+	emptyResponse bool
+}
+
+func (client *inventoryParentClient) Get(_ context.Context, request *privatev1.ComputeInstancesGetRequest, _ ...grpc.CallOption) (*privatev1.ComputeInstancesGetResponse, error) {
+	client.calls++
+	if client.err != nil {
+		return nil, client.err
+	}
+	if client.emptyResponse {
+		return nil, nil
+	}
+	if client.parent.GetId() != request.GetId() {
+		return nil, status.Error(codes.NotFound, "parent not found")
+	}
+	return privatev1.ComputeInstancesGetResponse_builder{Object: client.parent}.Build(), nil
 }
 
 func expectDeletionRetry(err error) {
@@ -202,10 +227,82 @@ var _ = Describe("buildSpec", func() {
 		spec := t.buildSpec()
 		Expect(spec.AccessMode).To(Equal(osacv1alpha1.VolumeAccessModeReadWriteOnce))
 	})
+
+	It("maps owner and disk image for an owned volume", func() {
+		t := &task{
+			volume: privatev1.Volume_builder{
+				Id: "vol-buildspec-owned",
+				Spec: privatev1.VolumeSpec_builder{
+					StorageTier:     "gold",
+					SizeGib:         100,
+					AccessMode:      privatev1.VolumeAccessMode_VOLUME_ACCESS_MODE_READ_WRITE_ONCE,
+					ComputeInstance: privatev1.ComputeInstanceLocalReference_builder{Id: "ci-01a1"}.Build(),
+					DiskImage: privatev1.DiskImageReference_builder{
+						Id:      "img-1",
+						Name:    "fedora",
+						Project: "project-1",
+						Shared:  true,
+					}.Build(),
+					DiskKey: proto.String("boot"),
+				}.Build(),
+			}.Build(),
+		}
+
+		spec := t.buildSpec()
+
+		Expect(spec.ComputeInstance).To(Equal(&osacv1alpha1.ComputeInstanceLocalReference{
+			ID: "ci-01a1",
+		}))
+		Expect(spec.Cluster).To(BeNil())
+		Expect(spec.DiskKey).To(Equal("boot"))
+		Expect(spec.DiskImage).To(Equal(&osacv1alpha1.DiskImageReference{
+			ID:      "img-1",
+			Name:    "fedora",
+			Project: "project-1",
+		}))
+	})
+
+	It("leaves the disk image nil for blank additional disks", func() {
+		t := &task{
+			volume: privatev1.Volume_builder{
+				Id: "vol-buildspec-blank",
+				Spec: privatev1.VolumeSpec_builder{
+					StorageTier:     "gold",
+					SizeGib:         100,
+					AccessMode:      privatev1.VolumeAccessMode_VOLUME_ACCESS_MODE_READ_WRITE_ONCE,
+					ComputeInstance: privatev1.ComputeInstanceLocalReference_builder{Id: "ci-01a1"}.Build(),
+					DiskKey:         proto.String("disk-1"),
+				}.Build(),
+			}.Build(),
+		}
+
+		spec := t.buildSpec()
+
+		Expect(spec.DiskImage).To(BeNil())
+		Expect(spec.ComputeInstance).NotTo(BeNil())
+	})
+
+	It("leaves owner, disk image and target nil for ownerless volumes", func() {
+		t := &task{
+			volume: privatev1.Volume_builder{
+				Id: "vol-buildspec-ownerless",
+				Spec: privatev1.VolumeSpec_builder{
+					StorageTier: "gold",
+					SizeGib:     100,
+					AccessMode:  privatev1.VolumeAccessMode_VOLUME_ACCESS_MODE_READ_WRITE_ONCE,
+				}.Build(),
+			}.Build(),
+		}
+
+		spec := t.buildSpec()
+
+		Expect(spec.ComputeInstance).To(BeNil())
+		Expect(spec.DiskImage).To(BeNil())
+	})
 })
 
 var _ = Describe("setDefaults", func() {
-	It("sets CREATING state when status is unspecified", func() {
+	It("sets PENDING state when status is unspecified", func() {
 		t := &task{
 			volume: privatev1.Volume_builder{
 				Id: "vol-defaults-1",
@@ -215,7 +312,7 @@ var _ = Describe("setDefaults", func() {
 		t.setDefaults()
 
 		Expect(t.volume.GetStatus().GetState()).To(
-			Equal(privatev1.VolumeState_VOLUME_STATE_CREATING),
+			Equal(privatev1.VolumeState_VOLUME_STATE_PENDING),
 		)
 	})
 
@@ -249,12 +346,208 @@ var _ = Describe("setDefaults", func() {
 
 		Expect(t.volume.HasStatus()).To(BeTrue())
 		Expect(t.volume.GetStatus().GetState()).To(
-			Equal(privatev1.VolumeState_VOLUME_STATE_CREATING),
+			Equal(privatev1.VolumeState_VOLUME_STATE_PENDING),
 		)
 	})
 })
 
 var _ = Describe("update", func() {
+	DescribeTable("preserves inventory only with persisted parent proof",
+		func(scenario string, ordinary, expectError bool) {
+			parent := privatev1.ComputeInstance_builder{
+				Id:       "parent-1",
+				Metadata: privatev1.Metadata_builder{Tenant: "tenant-1", Project: "project-1", Finalizers: []string{finalizers.Controller}}.Build(),
+				Spec: privatev1.ComputeInstanceSpec_builder{
+					BootDisk: privatev1.ComputeInstanceDisk_builder{SizeGib: proto.Int32(10), StorageTier: privatev1.StorageTierReference_builder{Name: "gold"}.Build()}.Build(),
+				}.Build(),
+				Status: privatev1.ComputeInstanceStatus_builder{VolumeRegistration: []*privatev1.ComputeInstanceVolumeRegistration{
+					privatev1.ComputeInstanceVolumeRegistration_builder{DiskKey: "boot", State: privatev1.ComputeInstanceVolumeRegistration_STATE_UNKNOWN}.Build(),
+				}}.Build(),
+			}.Build()
+			volume := privatev1.Volume_builder{
+				Id:       "inventory-volume",
+				Metadata: privatev1.Metadata_builder{Name: "ci-parent-1-boot", Tenant: "tenant-1", Project: "project-1", Creator: "system", Finalizers: []string{finalizers.Controller}}.Build(),
+				Spec: privatev1.VolumeSpec_builder{StorageTier: "gold", SizeGib: 10, AccessMode: privatev1.VolumeAccessMode_VOLUME_ACCESS_MODE_READ_WRITE_ONCE,
+					Topology: privatev1.VolumeTopology_builder{Segments: map[string]string{"osac.io/node": "osac-volume-registration-pending"}}.Build(),
+				}.Build(),
+				Status: privatev1.VolumeStatus_builder{State: privatev1.VolumeState_VOLUME_STATE_AVAILABLE, StateTransitionTime: controllers.NowTruncated(), Provider: "lvms", Protocol: privatev1.StorageProtocol_STORAGE_PROTOCOL_BLOCK}.Build(),
+			}.Build()
+			client := &inventoryParentClient{parent: parent}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			switch scenario {
+			case "wrong creator":
+				volume.GetMetadata().SetCreator("caller")
+			case "extra topology":
+				volume.GetSpec().GetTopology().SetSegments(map[string]string{"osac.io/node": "osac-volume-registration-pending", "zone": "a"})
+			case "near topology":
+				volume.GetSpec().GetTopology().SetSegments(map[string]string{"osac.io/node": "osac-volume-registration-pending-other"})
+			case "empty topology":
+				volume.GetSpec().GetTopology().SetSegments(nil)
+			case "never attempted":
+				parent.GetStatus().GetVolumeRegistration()[0].SetState(privatev1.ComputeInstanceVolumeRegistration_STATE_NEVER_ATTEMPTED)
+			case "noncommitted":
+				parent.GetStatus().GetVolumeRegistration()[0].SetState(privatev1.ComputeInstanceVolumeRegistration_STATE_NON_COMMITTED_FAILURE)
+			case "resolved":
+				parent.GetStatus().GetVolumeRegistration()[0].SetState(privatev1.ComputeInstanceVolumeRegistration_STATE_RESOLVED)
+				parent.GetStatus().SetVolumes([]*privatev1.ComputeInstanceVolume{privatev1.ComputeInstanceVolume_builder{DiskKey: "boot", VolumeId: volume.GetId()}.Build()})
+			case "ordinary":
+				volume.GetMetadata().SetName("pvc-collision")
+			case "unrelated project", "unrelated spec":
+				parent.GetStatus().SetVolumes([]*privatev1.ComputeInstanceVolume{privatev1.ComputeInstanceVolume_builder{DiskKey: "boot", VolumeId: "another-volume"}.Build()})
+				if scenario == "unrelated project" {
+					volume.GetMetadata().SetProject("another-project")
+				} else {
+					volume.GetSpec().SetSizeGib(41)
+				}
+			case "missing parent":
+				client.parent = nil
+			case "missing intent":
+				parent.GetStatus().SetVolumeRegistration(nil)
+			case "lookup unavailable":
+				client.err = status.Error(codes.Unavailable, "parent unavailable")
+			case "lookup denied":
+				client.err = status.Error(codes.PermissionDenied, "parent denied")
+			case "empty response":
+				client.emptyResponse = true
+			case "canceled":
+				cancel()
+			case "conflicting mapping":
+				parent.GetStatus().SetVolumes([]*privatev1.ComputeInstanceVolume{privatev1.ComputeInstanceVolume_builder{DiskKey: "boot", VolumeId: "another-volume"}.Build()})
+			case "deleting parent":
+				parent.GetMetadata().SetDeletionTimestamp(timestamppb.Now())
+			}
+			scheme := runtime.NewScheme()
+			Expect(osacv1alpha1.AddToScheme(scheme)).To(Succeed())
+			hubClient := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&osacv1alpha1.Volume{}).Build()
+			ctrl := gomock.NewController(GinkgoT())
+			hubs := controllers.NewMockHubCache(ctrl)
+			if ordinary {
+				volume.GetStatus().SetState(privatev1.VolumeState_VOLUME_STATE_CREATING)
+				volume.GetStatus().SetHub("hub-1")
+				hubs.EXPECT().Get(gomock.Any(), "hub-1").Return(&controllers.HubEntry{Namespace: "test-ns", Client: hubClient}, nil)
+			}
+			original := proto.Clone(volume)
+			task := &task{r: &function{logger: logger, hubCache: hubs, computeInstancesClient: client}, volume: volume}
+			err := task.update(ctx)
+			if expectError {
+				Expect(err).To(HaveOccurred())
+				task.r.volumesClient = NewMockVolumesClient(ctrl)
+				Expect(task.r.run(ctx, volume)).To(HaveOccurred())
+				Expect(proto.Equal(volume, original)).To(BeTrue())
+				if scenario == "lookup unavailable" {
+					Expect(status.Code(err)).To(Equal(codes.Unavailable))
+				}
+				if scenario == "lookup denied" {
+					Expect(status.Code(err)).To(Equal(codes.PermissionDenied))
+				}
+				if scenario == "canceled" {
+					Expect(err).To(MatchError(context.Canceled))
+				}
+			} else {
+				Expect(err).NotTo(HaveOccurred())
+			}
+			created := &osacv1alpha1.VolumeList{}
+			Expect(hubClient.List(context.Background(), created)).To(Succeed())
+			if ordinary {
+				Expect(created.Items).To(HaveLen(1))
+				Expect(created.Items[0].Spec.Topology.Segments).To(Equal(volume.GetSpec().GetTopology().GetSegments()))
+				Expect(volume.GetStatus().GetState()).To(Equal(privatev1.VolumeState_VOLUME_STATE_CREATING))
+			} else {
+				Expect(created.Items).To(BeEmpty())
+				Expect(proto.Equal(volume, original)).To(BeTrue())
+			}
+			if scenario == "UNKNOWN" {
+				volume.GetStatus().SetHub("")
+				Expect(task.delete(context.Background())).To(Succeed())
+				Expect(hasFinalizer(volume)).To(BeFalse())
+				Expect(client.calls).To(Equal(1))
+			}
+		},
+		Entry("UNKNOWN before ID persistence", "UNKNOWN", false, false),
+		Entry("resolved mapping", "resolved", false, false),
+		Entry("deleting parent", "deleting parent", false, false),
+		Entry("ordinary caller attribution", "wrong creator", true, false),
+		Entry("ordinary extra topology", "extra topology", true, false),
+		Entry("ordinary near topology", "near topology", true, false),
+		Entry("ordinary empty topology", "empty topology", true, false),
+		Entry("ordinary CSI placeholder node", "ordinary", true, false),
+		Entry("ordinary CSI never attempted", "never attempted", true, false),
+		Entry("ordinary CSI noncommitted", "noncommitted", true, false),
+		Entry("ordinary CSI CI-shaped name with unrelated project", "unrelated project", true, false),
+		Entry("ordinary CSI CI-shaped name with unrelated spec", "unrelated spec", true, false),
+		Entry("generated name alone", "missing parent", true, false),
+		Entry("no persisted intent", "missing intent", true, false),
+		Entry("lookup failure", "lookup unavailable", false, true),
+		Entry("lookup authorization failure", "lookup denied", false, true),
+		Entry("indeterminate lookup response", "empty response", false, true),
+		Entry("cancellation", "canceled", false, true),
+		Entry("conflicting mapped ID", "conflicting mapping", false, true),
+	)
+
+	DescribeTable("does not bypass candidate topologies without persisted inventory proof",
+		func(segments map[string]string) {
+			ctrl := gomock.NewController(GinkgoT())
+			hubs := controllers.NewMockHubCache(ctrl)
+			hubs.EXPECT().Get(gomock.Any(), "hub-1").Return(nil, errors.New("standalone hub lookup"))
+			volume := privatev1.Volume_builder{
+				Metadata: privatev1.Metadata_builder{Tenant: "tenant-1", Finalizers: []string{finalizers.Controller}}.Build(),
+				Spec: privatev1.VolumeSpec_builder{
+					Topology: privatev1.VolumeTopology_builder{Segments: segments}.Build(),
+				}.Build(),
+				Status: privatev1.VolumeStatus_builder{Hub: "hub-1"}.Build(),
+			}.Build()
+			task := &task{r: &function{logger: logger, hubCache: hubs}, volume: volume}
+			err := task.update(context.Background())
+			Expect(err).To(MatchError("standalone hub lookup"))
+			Expect(volume.GetStatus().GetState()).To(Equal(privatev1.VolumeState_VOLUME_STATE_PENDING))
+			Expect(volume.GetStatus().GetStateTransitionTime()).NotTo(BeNil())
+		},
+		Entry("legitimate placeholder node", map[string]string{"osac.io/node": "osac-volume-registration-pending"}),
+		Entry("standalone node", map[string]string{"osac.io/node": "worker-1"}),
+		Entry("missing topology", nil),
+		Entry("empty node", map[string]string{"osac.io/node": ""}),
+		Entry("not a prefix", map[string]string{"osac.io/node": "osac-volume-registration-pending-other"}),
+		Entry("not a superset", map[string]string{"osac.io/node": "osac-volume-registration-pending", "zone": "a"}),
+	)
+
+	It("preserves inventory finalizers, tenant validation and no-hub deletion", func() {
+		parent := privatev1.ComputeInstance_builder{
+			Id:       "parent-1",
+			Metadata: privatev1.Metadata_builder{Tenant: "tenant-1", Finalizers: []string{finalizers.Controller}}.Build(),
+			Spec: privatev1.ComputeInstanceSpec_builder{BootDisk: privatev1.ComputeInstanceDisk_builder{
+				SizeGib: proto.Int32(10), StorageTier: privatev1.StorageTierReference_builder{Name: "gold"}.Build(),
+			}.Build()}.Build(),
+			Status: privatev1.ComputeInstanceStatus_builder{VolumeRegistration: []*privatev1.ComputeInstanceVolumeRegistration{
+				privatev1.ComputeInstanceVolumeRegistration_builder{DiskKey: "boot", State: privatev1.ComputeInstanceVolumeRegistration_STATE_UNKNOWN}.Build(),
+			}}.Build(),
+		}.Build()
+		volume := privatev1.Volume_builder{
+			Id:       "inventory-volume",
+			Metadata: privatev1.Metadata_builder{Name: "ci-parent-1-boot", Creator: "system", Tenant: "tenant-1"}.Build(),
+			Spec: privatev1.VolumeSpec_builder{StorageTier: "gold", SizeGib: 10, AccessMode: privatev1.VolumeAccessMode_VOLUME_ACCESS_MODE_READ_WRITE_ONCE,
+				Topology: privatev1.VolumeTopology_builder{Segments: map[string]string{"osac.io/node": "osac-volume-registration-pending"}}.Build(),
+			}.Build(),
+			Status: privatev1.VolumeStatus_builder{
+				State:               privatev1.VolumeState_VOLUME_STATE_AVAILABLE,
+				StateTransitionTime: controllers.NowTruncated(),
+			}.Build(),
+		}.Build()
+		transitionTime := volume.GetStatus().GetStateTransitionTime()
+		task := &task{r: &function{logger: logger, computeInstancesClient: &inventoryParentClient{parent: parent}}, volume: volume}
+		Expect(task.update(context.Background())).To(Succeed())
+		Expect(hasFinalizer(volume)).To(BeTrue())
+		Expect(task.update(context.Background())).To(Succeed())
+		Expect(volume.GetStatus().GetHub()).To(BeEmpty())
+		Expect(volume.GetStatus().GetState()).To(Equal(privatev1.VolumeState_VOLUME_STATE_AVAILABLE))
+		Expect(volume.GetStatus().GetStateTransitionTime()).To(Equal(transitionTime))
+		volume.GetMetadata().SetTenant("")
+		Expect(task.update(context.Background())).To(Succeed())
+		Expect(volume.GetStatus().GetState()).To(Equal(privatev1.VolumeState_VOLUME_STATE_FAILED))
+		Expect(task.delete(context.Background())).To(Succeed())
+		Expect(hasFinalizer(volume)).To(BeFalse())
+	})
+
 	It("sets tenant and project annotations when creating the hub Volume", func() {
 		ctx := context.Background()
 		ctrl := gomock.NewController(GinkgoT())
@@ -764,6 +1057,296 @@ var _ = Describe("selectHub", func() {
 		err := t.selectHub(ctx)
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("no hubs available"))
+	})
+
+	It("ignores a supplied hub when the owner is a ComputeInstance", func() {
+		hubCache := controllers.NewMockHubCache(ctrl)
+		hubCache.EXPECT().
+			Get(gomock.Any(), "hub-ci").
+			Return(&controllers.HubEntry{
+				Namespace: "ci-hub-ns",
+				Client:    fake.NewClientBuilder().Build(),
+			}, nil)
+
+		parent := privatev1.ComputeInstance_builder{
+			Id:     "ci-01a1",
+			Status: privatev1.ComputeInstanceStatus_builder{Hub: "hub-ci"}.Build(),
+		}.Build()
+		client := &inventoryParentClient{parent: parent}
+
+		t := &task{
+			r: &function{
+				logger:                 logger,
+				hubCache:               hubCache,
+				computeInstancesClient: client,
+			},
+			volume: privatev1.Volume_builder{
+				Id: "vol-ci-supplied-ignored",
+				Spec: privatev1.VolumeSpec_builder{
+					ComputeInstance: privatev1.ComputeInstanceLocalReference_builder{Id: "ci-01a1"}.Build(),
+					SuppliedHub:     "hub-supplied",
+				}.Build(),
+			}.Build(),
+		}
+
+		err := t.selectHub(ctx)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(t.hubId).To(Equal("hub-ci"))
+	})
+
+	It("trusts a supplied hub for an owner kind that cannot be calculated", func() {
+		hubCache := controllers.NewMockHubCache(ctrl)
+		hubCache.EXPECT().
+			Get(gomock.Any(), "hub-supplied").
+			Return(&controllers.HubEntry{
+				Namespace: "supplied-ns",
+				Client:    fake.NewClientBuilder().Build(),
+			}, nil)
+
+		t := &task{
+			r: &function{
+				logger:   logger,
+				hubCache: hubCache,
+			},
+			volume: privatev1.Volume_builder{
+				Id: "vol-cluster-owned",
+				Spec: privatev1.VolumeSpec_builder{
+					Cluster:     privatev1.ClusterLocalReference_builder{Id: "cl-1"}.Build(),
+					SuppliedHub: "hub-supplied",
+				}.Build(),
+			}.Build(),
+		}
+
+		err := t.selectHub(ctx)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(t.hubId).To(Equal("hub-supplied"))
+		Expect(t.hubNamespace).To(Equal("supplied-ns"))
+	})
+
+	It("trusts a supplied hub for an ownerless volume", func() {
+		hubCache := controllers.NewMockHubCache(ctrl)
+		hubCache.EXPECT().
+			Get(gomock.Any(), "hub-supplied").
+			Return(&controllers.HubEntry{
+				Namespace: "supplied-ns",
+				Client:    fake.NewClientBuilder().Build(),
+			}, nil)
+
+		t := &task{
+			r: &function{
+				logger:   logger,
+				hubCache: hubCache,
+			},
+			volume: privatev1.Volume_builder{
+				Id: "vol-ownerless-supplied",
+				Spec: privatev1.VolumeSpec_builder{
+					SuppliedHub: "hub-supplied",
+				}.Build(),
+			}.Build(),
+		}
+
+		err := t.selectHub(ctx)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(t.hubId).To(Equal("hub-supplied"))
+	})
+
+	It("inherits the hub from the owning ComputeInstance", func() {
+		hubCache := controllers.NewMockHubCache(ctrl)
+		hubCache.EXPECT().
+			Get(gomock.Any(), "hub-ci").
+			Return(&controllers.HubEntry{
+				Namespace: "ci-hub-ns",
+				Client:    fake.NewClientBuilder().Build(),
+			}, nil)
+
+		parent := privatev1.ComputeInstance_builder{
+			Id:     "ci-01a1",
+			Status: privatev1.ComputeInstanceStatus_builder{Hub: "hub-ci"}.Build(),
+		}.Build()
+		client := &inventoryParentClient{parent: parent}
+
+		t := &task{
+			r: &function{
+				logger:                 logger,
+				hubCache:               hubCache,
+				computeInstancesClient: client,
+			},
+			volume: privatev1.Volume_builder{
+				Id: "vol-owned-hub",
+				Spec: privatev1.VolumeSpec_builder{
+					ComputeInstance: privatev1.ComputeInstanceLocalReference_builder{Id: "ci-01a1"}.Build(),
+				}.Build(),
+			}.Build(),
+		}
+
+		err := t.selectHub(ctx)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(client.calls).To(Equal(1))
+		Expect(t.hubId).To(Equal("hub-ci"))
+		Expect(t.hubNamespace).To(Equal("ci-hub-ns"))
+	})
+
+	It("fails when the owning ComputeInstance belongs to another tenant", func() {
+		parent := privatev1.ComputeInstance_builder{
+			Id:       "ci-01a1",
+			Metadata: privatev1.Metadata_builder{Tenant: "other-tenant", Project: "proj"}.Build(),
+			Status:   privatev1.ComputeInstanceStatus_builder{Hub: "hub-ci"}.Build(),
+		}.Build()
+		client := &inventoryParentClient{parent: parent}
+
+		t := &task{
+			r: &function{
+				logger:                 logger,
+				computeInstancesClient: client,
+			},
+			volume: privatev1.Volume_builder{
+				Id:       "vol-foreign-owner",
+				Metadata: privatev1.Metadata_builder{Tenant: "tenant-a", Project: "proj"}.Build(),
+				Spec: privatev1.VolumeSpec_builder{
+					ComputeInstance: privatev1.ComputeInstanceLocalReference_builder{Id: "ci-01a1"}.Build(),
+				}.Build(),
+			}.Build(),
+		}
+
+		err := t.selectHub(ctx)
+		Expect(err).To(HaveOccurred())
+		Expect(errors.Is(err, errOwnerScopeMismatch)).To(BeTrue())
+		Expect(err.Error()).To(ContainSubstring("other-tenant"))
+	})
+
+	It("fails when the owning ComputeInstance belongs to another project", func() {
+		parent := privatev1.ComputeInstance_builder{
+			Id:       "ci-01a1",
+			Metadata: privatev1.Metadata_builder{Tenant: "tenant-a", Project: "other-project"}.Build(),
+			Status:   privatev1.ComputeInstanceStatus_builder{Hub: "hub-ci"}.Build(),
+		}.Build()
+		client := &inventoryParentClient{parent: parent}
+
+		t := &task{
+			r: &function{
+				logger:                 logger,
+				computeInstancesClient: client,
+			},
+			volume: privatev1.Volume_builder{
+				Id:       "vol-foreign-project-owner",
+				Metadata: privatev1.Metadata_builder{Tenant: "tenant-a", Project: "proj"}.Build(),
+				Spec: privatev1.VolumeSpec_builder{
+					ComputeInstance: privatev1.ComputeInstanceLocalReference_builder{Id: "ci-01a1"}.Build(),
+				}.Build(),
+			}.Build(),
+		}
+
+		err := t.selectHub(ctx)
+		Expect(err).To(HaveOccurred())
+		Expect(errors.Is(err, errOwnerScopeMismatch)).To(BeTrue())
+		Expect(err.Error()).To(ContainSubstring("other-project"))
+	})
+
+	It("marks the volume FAILED instead of requeueing when the owner is out of scope", func() {
+		parent := privatev1.ComputeInstance_builder{
+			Id:       "ci-01a1",
+			Metadata: privatev1.Metadata_builder{Tenant: "other-tenant", Project: "proj"}.Build(),
+			Status:   privatev1.ComputeInstanceStatus_builder{Hub: "hub-ci"}.Build(),
+		}.Build()
+		client := &inventoryParentClient{parent: parent}
+
+		volume := privatev1.Volume_builder{
+			Id: "vol-foreign-owner-update",
+			Metadata: privatev1.Metadata_builder{
+				Tenant:     "tenant-a",
+				Project:    "proj",
+				Finalizers: []string{finalizers.Controller},
+			}.Build(),
+			Spec: privatev1.VolumeSpec_builder{
+				ComputeInstance: privatev1.ComputeInstanceLocalReference_builder{Id: "ci-01a1"}.Build(),
+			}.Build(),
+		}.Build()
+
+		t := &task{
+			r: &function{
+				logger:                 logger,
+				computeInstancesClient: client,
+			},
+			volume: volume,
+		}
+
+		err := t.update(ctx)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(volume.GetStatus().GetState()).To(Equal(privatev1.VolumeState_VOLUME_STATE_FAILED))
+		Expect(volume.GetStatus().GetMessage()).To(ContainSubstring("different tenant"))
+		Expect(volume.GetStatus().GetHub()).To(BeEmpty())
+	})
+
+	It("fails when the owning ComputeInstance is not found", func() {
+		parent := privatev1.ComputeInstance_builder{
+			Id:     "ci-other",
+			Status: privatev1.ComputeInstanceStatus_builder{Hub: "hub-ci"}.Build(),
+		}.Build()
+		client := &inventoryParentClient{parent: parent}
+
+		t := &task{
+			r: &function{
+				logger:                 logger,
+				computeInstancesClient: client,
+			},
+			volume: privatev1.Volume_builder{
+				Id: "vol-missing-owner",
+				Spec: privatev1.VolumeSpec_builder{
+					ComputeInstance: privatev1.ComputeInstanceLocalReference_builder{Id: "ci-gone"}.Build(),
+				}.Build(),
+			}.Build(),
+		}
+
+		err := t.selectHub(ctx)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("ci-gone"))
+		Expect(err.Error()).To(ContainSubstring("not found"))
+	})
+
+	It("fails when the owning ComputeInstance has no hub assigned", func() {
+		parent := privatev1.ComputeInstance_builder{
+			Id: "ci-01a1",
+		}.Build()
+		client := &inventoryParentClient{parent: parent}
+
+		t := &task{
+			r: &function{
+				logger:                 logger,
+				computeInstancesClient: client,
+			},
+			volume: privatev1.Volume_builder{
+				Id: "vol-owner-no-hub",
+				Spec: privatev1.VolumeSpec_builder{
+					ComputeInstance: privatev1.ComputeInstanceLocalReference_builder{Id: "ci-01a1"}.Build(),
+				}.Build(),
+			}.Build(),
+		}
+
+		err := t.selectHub(ctx)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("no hub assigned"))
+	})
+
+	It("fails when the owning ComputeInstance lookup fails", func() {
+		client := &inventoryParentClient{err: status.Error(codes.Unavailable, "parent unavailable")}
+
+		t := &task{
+			r: &function{
+				logger:                 logger,
+				computeInstancesClient: client,
+			},
+			volume: privatev1.Volume_builder{
+				Id: "vol-owner-lookup",
+				Spec: privatev1.VolumeSpec_builder{
+					ComputeInstance: privatev1.ComputeInstanceLocalReference_builder{Id: "ci-01a1"}.Build(),
+				}.Build(),
+			}.Build(),
+		}
+
+		err := t.selectHub(ctx)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("ci-01a1"))
+		Expect(err.Error()).To(ContainSubstring("parent unavailable"))
 	})
 })
 
@@ -1378,5 +1961,83 @@ var _ = Describe("create status population", func() {
 
 		Expect(f.run(ctx, volume)).To(Succeed())
 		Expect(statusUpdateCalled).To(BeFalse())
+	})
+})
+
+// The reconciler must write the finalizer list and version it read, so a concurrent change gets Aborted instead of
+// being lost.
+var _ = Describe("finalizer removal on delete", func() {
+	const (
+		foreignFinalizer = "test.osac.io/hold"
+		readVersion      = int32(7)
+	)
+
+	var volumesClient *MockVolumesClient
+
+	newDeletingVolume := func(list ...string) *privatev1.Volume {
+		return privatev1.Volume_builder{
+			Id: "vol-finalizer-guard",
+			Metadata: privatev1.Metadata_builder{
+				DeletionTimestamp: timestamppb.Now(),
+				Finalizers:        list,
+				Tenant:            "test-tenant",
+				Version:           readVersion,
+			}.Build(),
+		}.Build()
+	}
+
+	newFunction := func() *function {
+		return &function{
+			logger:         logger,
+			volumesClient:  volumesClient,
+			maskCalculator: masks.NewCalculator().Build(),
+		}
+	}
+
+	BeforeEach(func() {
+		ctrl := gomock.NewController(GinkgoT())
+		DeferCleanup(ctrl.Finish)
+		volumesClient = NewMockVolumesClient(ctrl)
+	})
+
+	It("preserves foreign finalizers and sends the version it read", func() {
+		var requests []*privatev1.VolumesUpdateRequest
+		volumesClient.EXPECT().
+			Update(gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(ctx context.Context, req *privatev1.VolumesUpdateRequest, opts ...grpc.CallOption) (*privatev1.VolumesUpdateResponse, error) {
+				requests = append(requests, proto.Clone(req).(*privatev1.VolumesUpdateRequest))
+				return &privatev1.VolumesUpdateResponse{Object: req.GetObject()}, nil
+			}).
+			Times(1)
+
+		volume := newDeletingVolume(finalizers.Controller, foreignFinalizer)
+		Expect(newFunction().run(context.Background(), volume)).To(Succeed())
+
+		Expect(requests).To(HaveLen(1))
+		Expect(requests[0].GetObject().GetMetadata().GetFinalizers()).To(Equal([]string{foreignFinalizer}))
+		Expect(requests[0].GetUpdateMask().GetPaths()).To(Equal([]string{"metadata.finalizers"}))
+		Expect(requests[0].GetObject().GetMetadata().GetVersion()).To(Equal(readVersion))
+	})
+
+	It("returns a conflict error when the server rejects the write with Aborted", func() {
+		volumesClient.EXPECT().
+			Update(gomock.Any(), gomock.Any(), gomock.Any()).
+			Return(nil, status.Error(codes.Aborted, "object has been modified")).
+			Times(1)
+
+		volume := newDeletingVolume(finalizers.Controller, foreignFinalizer)
+		err := newFunction().run(context.Background(), volume)
+
+		Expect(err).To(HaveOccurred())
+		Expect(controllers.IsConflict(err)).To(BeTrue())
+	})
+
+	It("doesn't write when the controller finalizer is already absent", func() {
+		volumesClient.EXPECT().
+			Update(gomock.Any(), gomock.Any(), gomock.Any()).
+			Times(0)
+
+		volume := newDeletingVolume(foreignFinalizer)
+		Expect(newFunction().run(context.Background(), volume)).To(Succeed())
 	})
 })

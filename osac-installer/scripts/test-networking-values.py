@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import secrets
 import subprocess
 import tempfile
 import unittest
@@ -100,6 +101,18 @@ def container_env(doc: dict, container: str | None = None) -> dict[str, str]:
     containers = doc["spec"]["template"]["spec"]["containers"]
     c = next(c for c in containers if container is None or c["name"] == container)
     return {e["name"]: e.get("value") for e in c.get("env", [])}
+
+
+def fulfillment_args(docs: list[dict]) -> list[str]:
+    args: list[str] = []
+    for doc in docs:
+        if doc["kind"] == "Deployment" and doc["metadata"]["name"].startswith(
+            "fulfillment-"
+        ):
+            for container in doc["spec"]["template"]["spec"]["containers"]:
+                args.extend(container.get("args") or [])
+                args.extend(container.get("command") or [])
+    return args
 
 
 def step_input(docs: list[dict]) -> dict:
@@ -266,7 +279,7 @@ class DefaultsTest(RenderFailureCase):
 
     def test_cidrs(self):
         self.assert_fails(
-            f"{DEFAULTS_PATH}.virtualNetworkIPv4CIDR must be a canonical IPv4 CIDR (got 10.200.0.1/16)",
+            f"{DEFAULTS_PATH}.virtualNetworkIPv4CIDR must be a canonical IPv4 CIDR (host bits must be zero)",
             self.defaults(virtualNetworkIPv4CIDR="10.200.0.1/16"),
         )
         self.assert_fails(
@@ -276,6 +289,19 @@ class DefaultsTest(RenderFailureCase):
         self.assert_fails(
             "/global/networking/networkClass/defaults/subnetIPv4CIDR", self.defaults(subnetIPv4CIDR="10.200.0.0")
         )
+
+    def test_cidr_error_does_not_log_the_value(self):
+        """The canonical-CIDR failure message must not echo the value."""
+        # The render error reaches the terminal and the CI logs, so the
+        # message keeps the field and the constraint but never the
+        # customer's CIDR value.
+        result = helm(self.defaults(virtualNetworkIPv4CIDR="10.200.0.1/16"))
+        self.assertNotEqual(result.returncode, 0, "non-canonical CIDR rendered")
+        self.assertIn(
+            f"{DEFAULTS_PATH}.virtualNetworkIPv4CIDR must be a canonical IPv4 CIDR",
+            result.stderr,
+        )
+        self.assertNotIn("10.200.0.1/16", result.stderr)
 
     def test_rule_shapes(self):
         cases = {
@@ -451,7 +477,11 @@ class ManifestsTest(unittest.TestCase):
     def test_agentless_registration_is_contract_format_and_unique(self):
         docs = render(
             services(False, True, False),
-            networking(fabricManager="agentless_net", k8sManager=""),
+            networking(
+                fabricManager="agentless_net",
+                k8sManager="",
+                agentlessNet={"transitPoolCidr": "100.64.0.0/16"},
+            ),
             {"operator": {"networkManagers": {"enabled": False}}},
         )
         registration = find(
@@ -531,6 +561,19 @@ class ManifestsTest(unittest.TestCase):
             for resource in (name, f"{name}/status")
         ]
         self.assertEqual(resources, expected_resources)
+        validations = policy["spec"]["validations"]
+        self.assertEqual(
+            validations[1]["message"],
+            "osac.openshift.io/vm-cluster is immutable after creation",
+        )
+        self.assertEqual(validations[1]["reason"], "Forbidden")
+        self.assertIn("vmTargetUnchanged", validations[1]["expression"])
+        variables = {v["name"]: v["expression"] for v in policy["spec"]["variables"]}
+        for kind in ("virtualnetworks", "subnets", "securitygroups", "networkattachments"):
+            self.assertIn(kind, variables["vmTargetKind"])
+        for expression in ("vmTargetBeforeSet", "vmTargetAfterSet"):
+            self.assertIn("osac.openshift.io/vm-cluster", variables[expression])
+        self.assertIn("request.operation == 'UPDATE'", variables["vmTargetBeforeSet"])
         self.assertEqual(binding["spec"]["policyName"], policy["metadata"]["name"])
         self.assertEqual(binding["spec"]["validationActions"], ["Deny"])
         self.assertEqual(
@@ -586,6 +629,7 @@ class AapSettingsTest(unittest.TestCase):
                 )
 
     def test_network_fulfillment_netris_settings_are_written_verbatim(self):
+        fixture_netris_password = secrets.token_urlsafe(32)
         config = {
             "NETRIS_CONTROLLER_URL": "https://netris.example.com",
             "NETRIS_VALIDATE_CERTS": "false",
@@ -597,7 +641,7 @@ class AapSettingsTest(unittest.TestCase):
                     "instanceGroups": {
                         "networkFulfillment": {
                             "config": config,
-                            "secret": {"NETRIS_PASSWORD": "test-password"},
+                            "secret": {"NETRIS_PASSWORD": fixture_netris_password},
                         }
                     }
                 }
@@ -608,12 +652,9 @@ class AapSettingsTest(unittest.TestCase):
         secret = find(docs, "Secret", "network-fulfillment-ig")
         self.assertEqual(set(secret["data"]), {"NETRIS_PASSWORD"})
 
-    def test_caas_netris_settings_reach_cluster_fulfillment(self):
-        # CaaS on Netris (NETWORK_CLASS=netris): the installation-owned
-        # connection settings come from the Netris settings under
-        # networkFulfillment and reach config-as-code, which sets them on the
-        # cluster-fulfillment container group; the Netris identity and
-        # password stay in the cluster-fulfillment ConfigMap and Secret.
+    def test_netris_manager_settings_reach_network_fulfillment_only(self):
+        """Keep manager configuration and credentials on the network worker."""
+        fixture_netris_password = secrets.token_urlsafe(32)
         docs = render(
             networking(fabricManager="netris"),
             {
@@ -621,47 +662,84 @@ class AapSettingsTest(unittest.TestCase):
                     "instanceGroups": {
                         "clusterFulfillment": {
                             "enabled": True,
-                            "config": {
-                                "NETWORK_CLASS": "netris",
-                                "NETWORK_STEPS_COLLECTION": "netris.steps",
-                                "NETRIS_USERNAME": "netris",
-                                "NETRIS_SITE_ID": "5",
-                                "NETRIS_TENANT_ID": "1",
-                                "NETRIS_TENANT_NAME": "Admin",
-                            },
-                            "secret": {"NETRIS_PASSWORD": "test-password"},
+                            "config": {"DNS_CLASS": "dns.route53.dns"},
                         },
                         "networkFulfillment": {
                             "config": {
                                 "NETRIS_CONTROLLER_URL": "https://netris.example.com",
                                 "NETRIS_VALIDATE_CERTS": "false",
                                 "NETRIS_CA_CONFIGMAP": "customer.netris-ca",
+                                "NETRIS_USERNAME": "netris",
+                                "NETRIS_SITE_ID": "5",
+                                "NETRIS_TENANT_ID": "1",
+                                "NETRIS_MGMT_VPC_ID": "4",
+                                "NETRIS_RESOURCE_CLASS_MAP": '{"fc430": {}}',
                             },
+                            "secret": {"NETRIS_PASSWORD": fixture_netris_password},
                         },
                     }
                 }
             },
         )
         config_as_code = find(docs, "Secret", "config-as-code-ig")["stringData"]
-        self.assertEqual(config_as_code["NETRIS_CONTROLLER_URL"], "https://netris.example.com")
-        self.assertEqual(config_as_code["NETRIS_VALIDATE_CERTS"], "false")
         self.assertEqual(config_as_code["NETRIS_CA_CONFIGMAP"], "customer.netris-ca")
+        self.assertNotIn("NETRIS_CONTROLLER_URL", config_as_code)
+        self.assertNotIn("NETRIS_VALIDATE_CERTS", config_as_code)
+
+        network_config = find(docs, "ConfigMap", "network-fulfillment-ig")["data"]
+        self.assertEqual(network_config["NETRIS_CONTROLLER_URL"], "https://netris.example.com")
+        self.assertEqual(network_config["NETRIS_USERNAME"], "netris")
+        self.assertEqual(network_config["NETRIS_SITE_ID"], "5")
+        self.assertEqual(network_config["NETRIS_TENANT_ID"], "1")
+        self.assertEqual(network_config["NETRIS_MGMT_VPC_ID"], "4")
+        self.assertEqual(network_config["NETRIS_RESOURCE_CLASS_MAP"], '{"fc430": {}}')
+        network_secret = find(docs, "Secret", "network-fulfillment-ig")
+        self.assertEqual(set(network_secret["data"]), {"NETRIS_PASSWORD"})
+
         cluster = find(docs, "ConfigMap", "cluster-fulfillment-ig")["data"]
-        self.assertEqual(cluster["NETWORK_CLASS"], "netris")
-        self.assertEqual(cluster["NETWORK_STEPS_COLLECTION"], "netris.steps")
-        self.assertEqual(cluster["NETRIS_USERNAME"], "netris")
-        self.assertNotIn("NETRIS_CONTROLLER_URL", cluster)
+        self.assertNotIn("NETWORK_CLASS", cluster)
+        self.assertNotIn("NETWORK_STEPS_COLLECTION", cluster)
+        self.assertFalse(any(key.startswith("NETRIS_") for key in cluster))
         secret = find(docs, "Secret", "cluster-fulfillment-ig")
-        self.assertEqual(set(secret.get("data") or secret.get("stringData")), {"NETRIS_PASSWORD"})
+        self.assertFalse(any(key.startswith("NETRIS_") for key in (secret.get("data") or {})))
 
     def test_cluster_fulfillment_rejects_installation_owned_netris_settings(self):
-        for key in ("NETRIS_CONTROLLER_URL", "NETRIS_VALIDATE_CERTS", "NETRIS_CA_PATH"):
+        for key in (
+            "NETRIS_CONTROLLER_URL",
+            "NETRIS_VALIDATE_CERTS",
+            "NETRIS_CA_PATH",
+            "NETWORK_CLASS",
+            "NETRIS_USERNAME",
+            "NETRIS_SITE_ID",
+            "NETRIS_TENANT_ID",
+            "NETRIS_TENANT_NAME",
+            "NETRIS_MGMT_VPC_ID",
+            "NETRIS_MGMT_VPC_NAME",
+            "NETRIS_RESOURCE_CLASS_MAP",
+            "NETWORK_STEPS_COLLECTION",
+        ):
             with self.subTest(key=key):
                 result = helm(
                     {"aap": {"instanceGroups": {"clusterFulfillment": {"enabled": True, "config": {key: "x"}}}}}
                 )
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(key, result.stderr)
+
+        fixture_netris_password = secrets.token_urlsafe(32)
+        result = helm(
+            {
+                "aap": {
+                    "instanceGroups": {
+                        "clusterFulfillment": {
+                            "enabled": True,
+                            "secret": {"NETRIS_PASSWORD": fixture_netris_password},
+                        }
+                    }
+                }
+            }
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("NETRIS_PASSWORD", result.stderr)
 
     def test_invalid_netris_ca_configmap_name_fails(self):
         result = helm(
@@ -676,7 +754,8 @@ class AapSettingsTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("NETRIS_CA_CONFIGMAP must be a ConfigMap name", result.stderr)
 
-    def test_netris_connection_settings_are_validated_for_cluster_fulfillment(self):
+    def test_netris_connection_settings_are_validated_for_network_fulfillment(self):
+        """Reject invalid Netris connection settings before rendering."""
         def nf_config(config: dict) -> dict:
             return {"aap": {"instanceGroups": {"networkFulfillment": {"config": config}}}}
 
@@ -697,9 +776,9 @@ class AapSettingsTest(unittest.TestCase):
         docs = render(
             nf_config({"NETRIS_CONTROLLER_URL": "https://netris.example.com:8443/", "NETRIS_VALIDATE_CERTS": "True"})
         )
-        config_as_code = find(docs, "Secret", "config-as-code-ig")["stringData"]
-        self.assertEqual(config_as_code["NETRIS_CONTROLLER_URL"], "https://netris.example.com:8443/")
-        self.assertEqual(config_as_code["NETRIS_VALIDATE_CERTS"], "true")
+        config = find(docs, "ConfigMap", "network-fulfillment-ig")["data"]
+        self.assertEqual(config["NETRIS_CONTROLLER_URL"], "https://netris.example.com:8443/")
+        self.assertEqual(config["NETRIS_VALIDATE_CERTS"], "True")
 
     def test_setting_names(self):
         result = helm({"aap": {"instanceGroups": {"networkFulfillment": {"config": {"lower_case": "x"}}}}})
@@ -753,16 +832,6 @@ class SubchartPlumbingTest(unittest.TestCase):
                     envs.update({e["name"]: e.get("value") for e in c.get("env", [])})
         return envs
 
-    @staticmethod
-    def fulfillment_args(docs) -> list[str]:
-        args = []
-        for doc in docs:
-            if doc["kind"] == "Deployment" and doc["metadata"]["name"].startswith("fulfillment-"):
-                for c in doc["spec"]["template"]["spec"]["containers"]:
-                    args.extend(c.get("args") or [])
-                    args.extend(c.get("command") or [])
-        return args
-
     def test_provisioning_enabled(self):
         for enabled in (True, False):
             with self.subTest(enabled=enabled):
@@ -771,9 +840,113 @@ class SubchartPlumbingTest(unittest.TestCase):
                 )
                 value = str(enabled).lower()
                 self.assertEqual(self.deployment_env(docs, "osac-operator").get("OSAC_PROVISIONING_ENABLED"), value)
-                args = self.fulfillment_args(docs)
+                args = fulfillment_args(docs)
                 self.assertIn(f"--networking-provisioning-enabled={value}", args)
                 self.assertIn("--networking-excluded-ipv4-cidrs=192.0.2.0/24,198.51.100.0/24", args)
+
+
+AGENTLESS_POOL = "100.64.0.0/16"
+
+
+class AgentlessTransitPoolTest(RenderFailureCase):
+    def agentless(self, **overrides) -> dict:
+        values = {"fabricManager": "agentless_net", "k8sManager": "cudn_evpn"}
+        values.update(overrides)
+        return networking(**values)
+
+    def test_pool_reaches_the_provider_fulfillment_and_network_class_step(self):
+        docs = render(self.agentless(agentlessNet={"transitPoolCidr": AGENTLESS_POOL}))
+        config = find(docs, "ConfigMap", "network-fulfillment-ig")
+        self.assertEqual(config["data"]["AGENTLESS_NET_TRANSIT_POOL"], AGENTLESS_POOL)
+        self.assertIn(
+            f"--networking-excluded-ipv4-cidrs={AGENTLESS_POOL}",
+            fulfillment_args(docs),
+        )
+        self.assertEqual(
+            step_input(docs)["excluded_ipv4_cidrs"],
+            step_input(render())["excluded_ipv4_cidrs"],
+        )
+
+    def test_pool_is_absent_for_another_fabric_manager(self):
+        docs = render(networking(fabricManager="netris"))
+        config = find(docs, "ConfigMap", "network-fulfillment-ig")
+        self.assertNotIn("AGENTLESS_NET_TRANSIT_POOL", config.get("data") or {})
+        self.assertFalse(
+            any(AGENTLESS_POOL in arg for arg in fulfillment_args(docs))
+        )
+
+    def test_pool_is_optional_when_provisioning_is_disabled(self):
+        docs = render(self.agentless(provisioningEnabled=False))
+        config = find(docs, "ConfigMap", "network-fulfillment-ig")
+        self.assertNotIn("AGENTLESS_NET_TRANSIT_POOL", config.get("data") or {})
+
+    def test_pool_is_required_with_agentless_provisioning(self):
+        self.assert_fails(
+            "agentlessNet.transitPoolCidr is required",
+            self.agentless(),
+        )
+
+    def test_pool_is_rejected_for_another_fabric_manager(self):
+        self.assert_fails(
+            "applies only when global.networking.fabricManager is agentless_net",
+            networking(
+                fabricManager="netris",
+                agentlessNet={"transitPoolCidr": AGENTLESS_POOL},
+            ),
+        )
+
+    def test_pool_must_be_canonical(self):
+        self.assert_fails(
+            "must be a canonical IPv4 CIDR",
+            self.agentless(agentlessNet={"transitPoolCidr": "100.64.0.1/16"}),
+        )
+
+    def test_pool_must_cover_the_vlan_range(self):
+        self.assert_fails(
+            "must be /19 or shorter",
+            self.agentless(agentlessNet={"transitPoolCidr": "100.64.0.0/20"}),
+        )
+
+    def test_pool_must_not_overlap_the_tenant_address_plan(self):
+        self.assert_fails(
+            "overlaps the tenant address plan",
+            self.agentless(agentlessNet={"transitPoolCidr": "10.200.0.0/19"}),
+        )
+
+    def test_pool_must_not_overlap_excluded_ranges(self):
+        self.assert_fails(
+            "overlaps an entry of global.networking.excludedIpv4Cidrs",
+            self.agentless(
+                excludedIpv4Cidrs=["100.64.128.0/17"],
+                agentlessNet={"transitPoolCidr": AGENTLESS_POOL},
+            ),
+        )
+
+    def test_pool_cannot_be_set_on_the_network_instance_group(self):
+        for key, message in (
+            (
+                "config",
+                "AGENTLESS_NET_TRANSIT_POOL must not be set through "
+                "aap.instanceGroups.networkFulfillment.config",
+            ),
+            (
+                "secret",
+                "AGENTLESS_NET_TRANSIT_POOL must not be set through "
+                "aap.instanceGroups.networkFulfillment.secret",
+            ),
+        ):
+            with self.subTest(key=key):
+                self.assert_fails(
+                    message,
+                    self.agentless(agentlessNet={"transitPoolCidr": AGENTLESS_POOL}),
+                    {
+                        "aap": {
+                            "instanceGroups": {
+                                "networkFulfillment": {key: {"AGENTLESS_NET_TRANSIT_POOL": AGENTLESS_POOL}}
+                            }
+                        }
+                    },
+                )
 
 
 LAB_OVERRIDES = {
@@ -792,7 +965,7 @@ LAB_OVERRIDES = {
         "instanceGroups": {
             "networkFulfillment": {
                 "config": {"NETRIS_CONTROLLER_URL": "https://netris.example.com", "NETRIS_SITE_ID": "1"},
-                "secret": {"NETRIS_PASSWORD": "test"},
+                "secret": {"NETRIS_PASSWORD": secrets.token_urlsafe(32)},
             }
         }
     },

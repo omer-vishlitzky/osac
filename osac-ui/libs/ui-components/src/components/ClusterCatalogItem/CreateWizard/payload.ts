@@ -1,6 +1,11 @@
 import type { MessageInitShape } from '@bufbuild/protobuf';
 
-import { type ClusterCatalogItem, ClusterCatalogItemSchema } from '@osac/types';
+import {
+  type ClusterCatalogItem,
+  ClusterCatalogItemSchema,
+  ClusterCatalogNodeSetSchema,
+  ClusterNodeSetMapSchema,
+} from '@osac/types';
 
 import type { ClusterCatalogItemValues } from './values';
 import { catalogGeneralItemPayload } from '../../CatalogItem/CatalogGeneralStep';
@@ -20,36 +25,32 @@ const toTrimmedString = (value: string) => value.trim();
 const toVersionReference = (value: ResourceSelectValue) => ({
   id: value.id,
   name: value.name,
-  shared: true,
+  tenant: 'shared',
 });
 
-const toNodeSetMap = (value: ClusterNodeSetRow[]) => {
-  const items = Object.create(null) as Record<
-    string,
-    {
-      size: number;
-      baremetalInstanceType: { id: string; name?: string; shared: boolean };
-    }
-  >;
+const toNodeSetMap = (
+  value: ClusterNodeSetRow[],
+): MessageInitShape<typeof ClusterNodeSetMapSchema> => {
+  const items: NonNullable<MessageInitShape<typeof ClusterNodeSetMapSchema>['items']> = {};
 
   for (const row of value) {
-    const name = row.name.trim();
-    const hostType = row.hostType;
-    const size = Number(row.size.trim());
-    if (!name || !hostType.id || !Number.isFinite(size) || size <= 0) {
-      continue;
-    }
-    items[name] = {
-      size,
-      baremetalInstanceType: {
-        id: hostType.id,
-        ...(hostType.name ? { name: hostType.name } : {}),
-        shared: true,
+    const nodeSet: MessageInitShape<typeof ClusterCatalogNodeSetSchema> = {
+      ...(row.size !== undefined ? { size: row.size } : {}),
+      worker: {
+        case: 'bareMetal',
+        value: {
+          instanceType: {
+            id: row.hostType.id,
+            name: row.hostType.name,
+            tenant: 'shared',
+          },
+        },
       },
     };
+    items[row.name] = nodeSet;
   }
 
-  return { items };
+  return { items: value.length > 0 ? items : undefined };
 };
 
 const buildClusterCatalogItemFieldsPayload = (
@@ -57,6 +58,17 @@ const buildClusterCatalogItemFieldsPayload = (
   item?: ClusterCatalogItem,
 ): CatalogItemFieldsInit => {
   const fields: CatalogItemFieldsInit = {};
+
+  const addOnOperators = catalogFieldPolicyFromValue(
+    values.addOnOperators,
+    (value) => value.length === 0,
+    (value) => ({ items: value }),
+  );
+  if (addOnOperators) {
+    fields.addOnOperators = addOnOperators;
+  } else if (item?.fields?.addOnOperators) {
+    fields.addOnOperators = undefined;
+  }
 
   const version = catalogFieldPolicyFromValue(values.version, isEmptyResource, toVersionReference);
   if (version) {

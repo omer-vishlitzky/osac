@@ -25,34 +25,34 @@ describe('VmReviewStep — Storage section', () => {
   it('lists the boot disk and each additional disk with size and resolved tier', async () => {
     renderReviewStep({
       bootDisk: {
-        sizeGib: provisioningFieldValue('40'),
+        sizeGib: provisioningFieldValue(40),
         storageTier: provisioningFieldValue({ id: 'id-balanced', name: 'balanced' }),
       },
       additionalDisks: provisioningFieldValue([
-        { sizeGib: '100', storageTier: { id: 'id-fast', name: 'fast' } },
+        { sizeGib: 100, storageTier: { id: 'id-fast', name: 'fast' } },
       ]),
     });
 
     expect(await screen.findByText('Storage')).toBeInTheDocument();
-    expect(screen.getByText('40 GB, balanced')).toBeInTheDocument();
-    expect(screen.getByText('100 GB, fast')).toBeInTheDocument();
+    expect(screen.getByText('40 GiB, balanced')).toBeInTheDocument();
+    expect(screen.getByText('100 GiB, fast')).toBeInTheDocument();
   });
 
   it('falls back to the raw tier value when no tier matches', async () => {
     renderReviewStep({
       bootDisk: {
-        sizeGib: provisioningFieldValue('40'),
+        sizeGib: provisioningFieldValue(40),
         storageTier: provisioningFieldValue({ id: '', name: 'unknown-tier' }),
       },
     });
 
-    expect(await screen.findByText('40 GB, unknown-tier')).toBeInTheDocument();
+    expect(await screen.findByText('40 GiB, unknown-tier')).toBeInTheDocument();
   });
 
   it('no longer lists the boot disk under the Configuration section', async () => {
     renderReviewStep({
       bootDisk: {
-        sizeGib: provisioningFieldValue('40'),
+        sizeGib: provisioningFieldValue(40),
         storageTier: provisioningFieldValue({ id: 'id-balanced', name: 'balanced' }),
       },
     });

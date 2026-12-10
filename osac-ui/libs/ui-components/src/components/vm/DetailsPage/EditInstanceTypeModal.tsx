@@ -19,9 +19,9 @@ import {
   InstanceTypeState,
   InstanceTypes,
 } from '@osac/types';
+import { useGetResource } from '@osac/ui-components/api/use-resource';
 
 import { cel } from '../../../api/cel';
-import { useInstanceType } from '../../../api/v1/instance-types';
 import { useTranslation } from '../../../hooks/useTranslation';
 import { getErrorMessage } from '../../../utils/error';
 import OsacForm from '../../Form/OsacForm';
@@ -32,7 +32,11 @@ import {
   emptyResourceSelectValue,
 } from '../../Form/ResourceSelectField';
 import { useUpdateVmInstanceType } from '../useUpdateVmInstanceType';
-import { formatInstanceTypeOptionLabel } from '../utils';
+import {
+  formatInstanceTypeDisplayName,
+  formatInstanceTypeSizing,
+  isGpuCompatibleInstanceType,
+} from '../utils';
 
 interface EditInstanceTypeModalProps {
   vm: ComputeInstance;
@@ -45,9 +49,6 @@ interface FormValues {
 
 type CurrentTypeStatus = 'loading' | 'ready' | 'error';
 
-const hasGpu = (item: { spec?: { gpu?: unknown } } | undefined): boolean =>
-  Boolean(item?.spec?.gpu);
-
 const validationSchema = (t: TFunction) =>
   Yup.object({
     instanceType: Yup.object({
@@ -58,12 +59,14 @@ const validationSchema = (t: TFunction) =>
 const EditInstanceTypeModal = ({ vm, onClose }: EditInstanceTypeModalProps) => {
   const { t } = useTranslation();
   const { updateInstanceType } = useUpdateVmInstanceType();
-  const {
-    data: currentType,
-    isLoading,
-    isError,
-    refetch,
-  } = useInstanceType(vm.spec?.instanceType?.id);
+  const id = vm.spec?.instanceType?.id;
+  const { data, isLoading, isError, refetch } = useGetResource(
+    InstanceTypes,
+    { id },
+    { enabled: !!id },
+  );
+  const currentType = data?.object;
+
   const [submitError, setSubmitError] = useState<unknown>();
 
   const currentTypeStatus: CurrentTypeStatus = isLoading
@@ -138,6 +141,13 @@ const EditInstanceTypeModal = ({ vm, onClose }: EditInstanceTypeModalProps) => {
               <Content component="p">
                 {t('Select a new instance type for this virtual machine.')}
               </Content>
+              {currentTypeStatus === 'ready' && currentType?.spec?.gpu ? (
+                <Content component="p">
+                  {t(
+                    'GPU configuration cannot change during resize. Only instance types with the same GPU configuration are listed.',
+                  )}
+                </Content>
+              ) : null}
               {currentTypeStatus === 'error' ? (
                 <Alert
                   variant="danger"
@@ -163,9 +173,15 @@ const EditInstanceTypeModal = ({ vm, onClose }: EditInstanceTypeModalProps) => {
                     if (currentTypeStatus !== 'ready' || !currentType) {
                       return true;
                     }
-                    return hasGpu(item as InstanceType) === hasGpu(currentType);
+                    return isGpuCompatibleInstanceType(currentType, item as InstanceType);
                   }}
-                  formatOptionLabel={(item) => formatInstanceTypeOptionLabel(item as InstanceType)}
+                  formatOptionLabel={(item) =>
+                    formatInstanceTypeDisplayName(item as InstanceType, ` (${t('deprecated')})`)
+                  }
+                  getOptionDescription={(item) => {
+                    const sizing = formatInstanceTypeSizing(item as InstanceType);
+                    return sizing === '—' ? undefined : sizing;
+                  }}
                   placeholder={t('Select an instance type')}
                   loadErrorTitle={t('Error loading instance types')}
                   emptyTitle={t('No instance types available')}

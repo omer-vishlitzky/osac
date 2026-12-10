@@ -111,16 +111,20 @@ describe('navRowsForRole', () => {
     expect(findLink('tenant-idp-manager', 'projects')).toBeUndefined();
   });
 
-  it('includes Networking section for all roles except IDP manager', () => {
-    for (const role of [...nonIdpRoles, 'admin'] as UserRole[]) {
-      const networking = findSection(role, 'nav-tenant-networking');
-      expect(networking).toBeDefined();
-      expect(networking?.children).toEqual([
+  it('includes all tenant networking links for tenant roles', () => {
+    for (const role of nonIdpRoles) {
+      expect(findSection(role, 'nav-tenant-networking')?.children).toEqual([
         {
           kind: 'link',
           id: 'virtual-networks',
           label: 'Virtual networks',
           path: '/networking/virtual-networks',
+        },
+        {
+          kind: 'link',
+          id: 'subnets',
+          label: 'Subnets',
+          path: '/networking/subnets',
         },
         {
           kind: 'link',
@@ -136,24 +140,37 @@ describe('navRowsForRole', () => {
         },
       ]);
     }
+
+    expect(findSection('admin', 'nav-tenant-networking')?.children).toEqual([
+      {
+        kind: 'link',
+        id: 'external-ip-pools',
+        label: 'External IP pools',
+        path: '/admin/infrastructure/external-ip-pools',
+      },
+    ]);
+
     const networking = findSection('tenant-idp-manager', 'nav-tenant-networking');
     expect(networking).toBeUndefined();
   });
 
-  it('Administration section shows up only for admin role', () => {
+  it('Administration section shows up for admin and tenant admin only', () => {
     expect(findSection('admin', 'nav-administration')).toBeDefined();
-    for (const role of ['tenant-user', 'tenant-admin', 'tenant-idp-manager'] as UserRole[]) {
+    expect(findSection('tenant-admin', 'nav-administration')).toBeDefined();
+    for (const role of ['tenant-user', 'tenant-idp-manager'] as UserRole[]) {
       expect(findSection(role, 'nav-administration')).toBeUndefined();
     }
   });
 
-  it('includes only Tenants under Administration for admin role', () => {
+  it('includes Tenants, Quotas and Billing under Administration for admin role', () => {
     expect(findSection('admin', 'nav-administration')?.children).toEqual([
       { kind: 'link', id: 'tenant', label: 'Tenants', path: '/admin/tenants' },
+      { kind: 'link', id: 'quotas', label: 'Quotas', path: '/admin/quotas' },
+      { kind: 'link', id: 'billing', label: 'Billing', path: '/admin/billing' },
     ]);
   });
 
-  it('Infrastructure section shows up only for admin role and contains instance types, external IP pools, bare metal instance types, and disk images', () => {
+  it('Infrastructure section shows up only for admin role and contains instance types, bare metal instance types, and disk images', () => {
     expect(findSection('admin', 'nav-infrastructure')).toEqual({
       kind: 'section',
       id: 'nav-infrastructure',
@@ -161,16 +178,17 @@ describe('navRowsForRole', () => {
       children: [
         {
           kind: 'link',
+          id: 'add-on-operators',
+          label: 'Add-on operators',
+          path: '/admin/infrastructure/add-on-operators',
+          service: ServiceTier.CAAS,
+        },
+        {
+          kind: 'link',
           id: 'instance-types',
           label: 'Instance types',
           path: '/admin/infrastructure/instance-types',
           service: ServiceTier.VMAAS,
-        },
-        {
-          kind: 'link',
-          id: 'external-ip-pools',
-          label: 'External IP pools',
-          path: '/admin/infrastructure/external-ip-pools',
         },
         {
           kind: 'link',

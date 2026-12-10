@@ -8,6 +8,20 @@
 global:
   # Required stable identity for this OSAC/fulfillment-service deployment.
   osacDeploymentId: ""
+  # Prefix fulfillment prepends to a tenant name to form that tenant's event
+  # topic (osac.events.acme by default). Metering discovers tenants by this
+  # prefix, and the Kafka ACLs for event topics use it too. Include the
+  # trailing dot. Empty leaves every side on osac.events.
+  # Do not use a prefix that covers osac.metering. (for example osac. or
+  # osac.metering.). Those Kafka permissions include metering's own topics.
+  # Changing this value stops metering from reading events under the old prefix.
+  # Events on the old topics that were not folded before the change are not read
+  # after it, and the fold reads each tenant's new topic from the beginning.
+  # A metering pod that still uses the previous prefix deletes a tenant's folded
+  # history and progress after that tenant is absent from its topic listing. An
+  # ACL change that hides the previous topics from that pod makes the tenant
+  # absent. Coordinate that ACL change with removing the pod so those facts stay.
+  eventTopicPrefix: "osac.events."
   # [REQUIRED on OpenShift, via --set global.clusterDomain=$(oc get ingresses.config/cluster -o jsonpath='{.spec.domain}')]
   # Backs the tpl-templated defaults below (service.auth.issuerUrl,
   # service.idp.url, service.vault.keycloakIssuerUrl) so they automatically
@@ -20,11 +34,33 @@ global:
   # <service.externalHostname>:443 for OpenShift.
   fulfillment:
     endpoint: ""
+  # Optional billing provider. Leave provider null to disable billing. The
+  # credential lives in an existing Secret that is mounted into the fulfillment
+  # gRPC server; never put it in values. Metering can consume the same block.
+  billing:
+    provider: null
+    # Example:
+    #   provider:
+    #     key: m360
+    #     baseUrl: https://billing.example.com/api/v1/external
+    #     credentialSecret: {name: billing-token, key: api-token}
+    #     # Optional: extra CA bundle the service trusts for the provider.
+    #     caSecret: {name: billing-ca, key: ca-bundle}
+    tuning:
+      retryCount: 3
+      pricingBreaker:
+        failureThreshold: 5
+        failureWindowSeconds: 30
+        openSeconds: 30
   fulfillmentTrust:
     # Enables trust reconciliation for tenant-scoped ClusterOrders.
     # Enable only when tenant CSI trust support is deployed.
     enabled: false
     tenantNamespace: osac-csi
+  # --- Quota ---
+  # Enable quota enforcement. The quota APIs stay registered either way.
+  quota:
+    enabled: false
   # --- Service Enablement ---
   # Controls which service tiers are active across all OSAC components.
   # When all are true (the default), OSAC operates as a full-stack cloud.
@@ -57,6 +93,14 @@ global:
     fabricManager: ""
     # OSAC Kubernetes Manager; required with VMaaS. "" or cudn_evpn.
     k8sManager: ""
+    # [AgentlessNet only] Provider-owned IPv4 pool that every VirtualNetwork
+    # transit /31 is allocated from. Required when fabricManager is
+    # agentless_net and provisioningEnabled is true. /19 or shorter: it must
+    # hold two addresses for each of the 4094 provider VLANs. It may not
+    # overlap the tenant address plan or any excluded IPv4 range, and it
+    # cannot change while VirtualNetworks exist.
+    agentlessNet:
+      transitPoolCidr: ""
     # Groups allowed to create, update, or delete the customer-managed Netris
     # CA ConfigMap named by
     # aap.instanceGroups.networkFulfillment.config.NETRIS_CA_CONFIGMAP.
@@ -315,6 +359,8 @@ aap:
     eeImage: ""
     projectGitUri: ""
     projectGitBranch: ""
+    # Override with the internal API Route when AAP runs on a separate cluster.
+    fulfillmentInternalApiUrl: "https://fulfillment-internal-api:8001"
     remoteClusterKubeconfigSecretName: ""
     remoteClusterKubeconfigSecretKey: kubeconfig
   instanceGroups:
@@ -325,6 +371,9 @@ aap:
         DNS_ZONE: ""
         EXTERNAL_ACCESS_BASE_DOMAIN: ""
         EXTERNAL_ACCESS_SUPPORTED_BASE_DOMAINS: ""
+        # Provider-reserved IPv4 range (first-last) for guest ingress VIPs.
+        # Required by the CI CaaS template (osac.templates.ocp_ci_small).
+        CI_GUEST_INGRESS_IP_RANGE: ""
         EXTERNAL_ACCESS_API_INTERNAL_NETWORK: ""
         HOSTED_CLUSTER_BASE_DOMAIN: ""
         HOSTED_CLUSTER_CONTROLLER_AVAILABILITY_POLICY: ""
@@ -451,8 +500,6 @@ bmf:
       secretNames:
         inventoryConfig: "osac-inventory-config-metal3-test"
         managementConfig: "osac-management-config-metal3-test"
-  configMaps:
-    profiles: "osac-profiles"
   env:
     aapInsecureSkipVerify: "true"
   bcm:
@@ -478,7 +525,10 @@ bmf:
     tokenSecretKey: "token"
     tokenValue: ""
     caCert: ""
-    allowInsecureHTTP: false
+    # Verify BMC TLS certificates on the BareMetalHosts the NetBox inventory
+    # backend creates. The NetBox device custom field
+    # osac_bmc_certificate_verification overrides it per device.
+    enableBMCCertificateVerification: true
   metal3:
     enabled: false
     # Namespace where Metal3 inventory reads BareMetalHost resources.

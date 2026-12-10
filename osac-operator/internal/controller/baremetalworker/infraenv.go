@@ -6,26 +6,30 @@ package baremetalworker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/osac-project/osac/osac-operator/api/v1alpha1"
+	"github.com/osac-project/osac/osac-operator/internal/controller/assistedservice"
 	privatev1 "github.com/osac-project/osac/proto/gen/osac/private/v1"
 )
 
 const (
-	infraEnvNameSuffix   = "-infraenv"
+	infraEnvNameSuffix   = assistedservice.InfraEnvNameSuffix
 	pullSecretNameSuffix = "-pull-secret"
 	// ignitionSizeWarningThreshold is 75% of the 64 KiB BMI user data limit; above it the controller
 	// warns that discovery ignition is approaching that ceiling.
@@ -34,6 +38,7 @@ const (
 	eventReasonIgnitionSizeWarning   = "DiscoveryIgnitionSizeWarning"
 	reasonInfraEnvReady              = "InfraEnvReady"
 	reasonIgnitionPending            = "IgnitionPending"
+	reasonIgnitionInvalid            = "IgnitionInvalid"
 	reasonIgnitionPendingMessage     = "waiting for discovery ignition URL"
 	infraEnvUIDAnnotation            = "osac.openshift.io/infraenv-uid"
 	eventReasonStaleIgnition         = "StaleIgnition"
@@ -42,7 +47,8 @@ const (
 	sshKeyResolutionRetry            = time.Minute
 )
 
-var infraEnvGVK = schema.GroupVersionKind{Group: "agent-install.openshift.io", Version: agentInstallAPIVersion, Kind: "InfraEnv"}
+var errPullSecretMissing = errors.New("neither spec.pullSecret nor templateParameters.pull_secret is available")
+var errSSHKeyDataMissing = errors.New("no public_key data")
 
 // infraEnvEvidence is the invocation-local result of the single InfraEnv
 // observation. object is nil only when absence was authoritative (an uncached
@@ -60,9 +66,8 @@ type infraEnvEvidence struct {
 // the disk image belong to the stage that needs them. A durable write made here
 // (creating the object, replacing stale Ready evidence, or persisting a
 // stale-worker classification) reports mutated=true and ends the invocation; a
-// missing creation prerequisite, an unknown lookup or a foreign object is
-// returned as evidence.err for the caller to merge, never as a global gate on
-// existing-worker work.
+// missing creation prerequisite returns a wait, while an unknown lookup or
+// foreign object is held in evidence.err. Neither gates existing-worker work.
 func (r *Reconciler) observeInfraEnvEvidence(
 	ctx context.Context, co *v1alpha1.ClusterOrder, cluster *privatev1.Cluster,
 ) (infraEnvEvidence, ctrl.Result, bool, error) {
@@ -104,9 +109,8 @@ func (r *Reconciler) observeInfraEnvEvidence(
 // a present object must be controlled by this ClusterOrder before its UID or boot
 // artifacts are consumed as evidence.
 func (r *Reconciler) observeInfraEnvObject(ctx context.Context, co *v1alpha1.ClusterOrder) (*unstructured.Unstructured, error) {
-	key := client.ObjectKey{Name: co.Name + infraEnvNameSuffix, Namespace: co.Namespace}
-	cached := &unstructured.Unstructured{}
-	cached.SetGroupVersionKind(infraEnvGVK)
+	key := client.ObjectKey{Name: assistedservice.InfraEnvName(co.Name), Namespace: co.Namespace}
+	cached := assistedservice.NewInfraEnvObject()
 	err := r.Get(ctx, key, cached)
 	if err == nil {
 		return cached, validateInfraEnvOwner(co, cached)
@@ -120,8 +124,7 @@ func (r *Reconciler) observeInfraEnvObject(ctx context.Context, co *v1alpha1.Clu
 	if reader == nil {
 		reader = r.Client
 	}
-	current := &unstructured.Unstructured{}
-	current.SetGroupVersionKind(infraEnvGVK)
+	current := assistedservice.NewInfraEnvObject()
 	switch err := reader.Get(ctx, key, current); {
 	case err == nil:
 		return current, validateInfraEnvOwner(co, current)
@@ -163,7 +166,7 @@ func (r *Reconciler) deriveInfraEnvPending(
 	ctx context.Context, co *v1alpha1.ClusterOrder, infraEnv *unstructured.Unstructured,
 ) error {
 	key := client.ObjectKeyFromObject(infraEnv)
-	ignitionURL, _, err := unstructured.NestedString(infraEnv.Object, "status", "bootArtifacts", "discoveryIgnitionURL")
+	ignitionURL, _, err := assistedservice.DiscoveryIgnitionURL(infraEnv)
 	if err != nil {
 		return fmt.Errorf("reading infraenv %s ignition URL: %w", key, err)
 	}
@@ -186,11 +189,11 @@ func (r *Reconciler) deriveInfraEnvPending(
 // cleared first, so a replacement object never inherits a stale success and the
 // reset survives a missing pull secret. The pull secret and the owned,
 // deterministically named InfraEnv are then created; that Create is the durable
-// boundary. A missing prerequisite is returned as held evidence instead.
+// boundary. A missing prerequisite returns a wait without ending existing-worker work.
 func (r *Reconciler) createMissingInfraEnv(
 	ctx context.Context, co *v1alpha1.ClusterOrder, cluster *privatev1.Cluster,
 ) (infraEnvEvidence, ctrl.Result, bool, error) {
-	key := client.ObjectKey{Name: co.Name + infraEnvNameSuffix, Namespace: co.Namespace}
+	key := client.ObjectKey{Name: assistedservice.InfraEnvName(co.Name), Namespace: co.Namespace}
 	if apimeta.IsStatusConditionTrue(co.Status.Conditions, v1alpha1.ConditionInfraEnvReady) {
 		ctrllog.FromContext(ctx).Info("InfraEnv deleted while InfraEnvReady=True, resetting condition", "infraenv", key)
 		if err := r.setInfraEnvReady(ctx, co, metav1.ConditionFalse, reasonInfraEnvRecreated,
@@ -205,6 +208,12 @@ func (r *Reconciler) createMissingInfraEnv(
 		}
 	}
 	if err := r.ensurePullSecret(ctx, co); err != nil {
+		if errors.Is(err, errPullSecretMissing) {
+			if condErr := r.setInfraEnvReady(ctx, co, metav1.ConditionFalse, "PullSecretMissing", err.Error()); condErr != nil {
+				return infraEnvEvidence{}, ctrl.Result{}, false, condErr
+			}
+			return infraEnvEvidence{}, ctrl.Result{RequeueAfter: infraEnvRequeueInterval}, false, nil
+		}
 		return infraEnvEvidence{err: fmt.Errorf("ensuring pull secret: %w", err)}, ctrl.Result{}, false, nil
 	}
 	// Resolve the Cluster's registered SSH-key Secret only now, immediately
@@ -217,7 +226,10 @@ func (r *Reconciler) createMissingInfraEnv(
 			keyErr.Error()); condErr != nil {
 			return infraEnvEvidence{}, ctrl.Result{}, false, condErr
 		}
-		return infraEnvEvidence{err: keyErr}, ctrl.Result{RequeueAfter: sshKeyResolutionRetry}, false, nil
+		if status.Code(keyErr) == codes.NotFound || errors.Is(keyErr, errSSHKeyDataMissing) {
+			return infraEnvEvidence{}, ctrl.Result{RequeueAfter: sshKeyResolutionRetry}, false, nil
+		}
+		return infraEnvEvidence{err: keyErr}, ctrl.Result{}, false, nil
 	}
 	infraEnv, err := r.buildInfraEnv(co, key.Name, sshAuthorizedKey)
 	if err != nil {
@@ -236,13 +248,14 @@ func (r *Reconciler) createMissingInfraEnv(
 
 // fetchDiscoveryIgnition is the create stage's input reader: it fetches and
 // validates the observed InfraEnv's discovery ignition and reports Ready only for
-// bytes it actually verified. A missing URL reports pending evidence and waits;
-// a failed fetch or invalid JSON is an error and never a successful input.
+// bytes it actually verified. A missing URL reports pending evidence and waits.
+// Invalid JSON also waits for the artifact to be repaired. Fetch and status-write
+// failures remain errors.
 func (r *Reconciler) fetchDiscoveryIgnition(
 	ctx context.Context, co *v1alpha1.ClusterOrder, infraEnv *unstructured.Unstructured,
 ) ([]byte, ctrl.Result, error) {
 	key := client.ObjectKeyFromObject(infraEnv)
-	ignitionURL, _, err := unstructured.NestedString(infraEnv.Object, "status", "bootArtifacts", "discoveryIgnitionURL")
+	ignitionURL, _, err := assistedservice.DiscoveryIgnitionURL(infraEnv)
 	if err != nil {
 		return nil, ctrl.Result{}, fmt.Errorf("reading infraenv %s ignition URL: %w", key, err)
 	}
@@ -259,7 +272,11 @@ func (r *Reconciler) fetchDiscoveryIgnition(
 		return nil, ctrl.Result{}, fmt.Errorf("fetching discovery ignition for %s: %w", key, err)
 	}
 	if !json.Valid(ignition) {
-		return nil, ctrl.Result{}, fmt.Errorf("discovery ignition for %s is not valid JSON", key)
+		if err := r.setInfraEnvReady(ctx, co, metav1.ConditionFalse, reasonIgnitionInvalid,
+			"discovery ignition is not valid JSON"); err != nil {
+			return nil, ctrl.Result{}, err
+		}
+		return nil, ctrl.Result{RequeueAfter: infraEnvRequeueInterval}, nil
 	}
 	if len(ignition) > ignitionSizeWarningThreshold {
 		r.recorder.Eventf(co, nil, corev1.EventTypeWarning, eventReasonIgnitionSizeWarning, "FetchIgnition",
@@ -298,7 +315,7 @@ func (r *Reconciler) ensurePullSecret(ctx context.Context, co *v1alpha1.ClusterO
 		}
 	}
 	if pullSecret == "" {
-		return fmt.Errorf("no pull secret available on ClusterOrder %s (neither spec.pullSecret nor templateParameters.pull_secret)", co.Name)
+		return errPullSecretMissing
 	}
 
 	secret := &corev1.Secret{
@@ -345,9 +362,9 @@ func (r *Reconciler) resolveClusterSSHAuthorizedKey(
 	if err != nil {
 		return "", err
 	}
-	key := string(response.GetObject().GetData()["public_key"])
+	key := strings.TrimSpace(string(response.GetObject().GetData()["public_key"]))
 	if key == "" {
-		return "", fmt.Errorf("SSH key Secret %q has no public_key data", id)
+		return "", fmt.Errorf("SSH key Secret %q: %w", id, errSSHKeyDataMissing)
 	}
 	return key, nil
 }
@@ -355,16 +372,15 @@ func (r *Reconciler) resolveClusterSSHAuthorizedKey(
 // buildInfraEnv constructs the (unstructured) InfraEnv object: late binding (no clusterRef),
 // owned by the ClusterOrder, referencing the cluster pull secret and SSH key.
 func (r *Reconciler) buildInfraEnv(co *v1alpha1.ClusterOrder, name, sshAuthorizedKey string) (*unstructured.Unstructured, error) {
-	infraEnv := &unstructured.Unstructured{}
-	infraEnv.SetGroupVersionKind(infraEnvGVK)
+	infraEnv := assistedservice.NewInfraEnvObject()
 	infraEnv.SetName(name)
 	infraEnv.SetNamespace(co.Namespace)
 
 	// The pull-secret Secret is ensured by ensurePullSecret before InfraEnv creation.
-	// No clusterRef is set (late binding): agents
-	// register unbound and are bound explicitly after MAC correlation (OSAC-4160).
+	// Leave clusterRef unset so Agents register unbound and CAP-Agent can
+	// claim them after OSAC matches their MACs.
 	spec := map[string]interface{}{
-		"pullSecretRef": map[string]interface{}{"name": co.Name + pullSecretNameSuffix},
+		"pullSecretRef": map[string]interface{}{jsonNameField: co.Name + pullSecretNameSuffix},
 	}
 	if sshAuthorizedKey != "" {
 		spec["sshAuthorizedKey"] = sshAuthorizedKey
@@ -403,7 +419,7 @@ func (r *Reconciler) trackInfraEnvUID(
 		return fmt.Errorf("reading ClusterOrder for InfraEnv UID recording: %w", err)
 	}
 	if !sameWorkerOrder(co, base) || base.Annotations[infraEnvUIDAnnotation] != co.Annotations[infraEnvUIDAnnotation] {
-		return fmt.Errorf("ClusterOrder changed before InfraEnv UID recording")
+		return errWorkerObservationChanged
 	}
 	next := base.DeepCopy()
 	if next.Annotations == nil {

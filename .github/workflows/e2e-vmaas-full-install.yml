@@ -36,12 +36,27 @@ on:
         required: false
         type: string
         default: ""
+      tier:
+        description: >-
+          Which tests to run on the commit: empty for sanity, or "full" for sanity and regression together
+        required: false
+        type: string
+        default: ""
     secrets:
       # Passed by a caller (the merge queue, for its ci-observe capture).
       # Empty when the workflow runs on its own schedule; a run without the
       # password still passes, it just leaves no telemetry.
       CI_OBSERVE_OTLP_PASSWORD:
         description: The central ci-observe OTLP ingest password, used by the live telemetry push when ci-observe is on
+        required: false
+      # The OSAC CI app (the organization secrets OSAC_CI_APP_ID and OSAC_CI_APP_PRIVATE_KEY). With both, the logs
+      # artifact of the job is kept in the private osac-project/osac-ci-artifacts repository instead of being
+      # downloadable from this public run; without them it is uploaded to the run as before.
+      OSAC_CI_APP_ID:
+        description: ID of the OSAC CI GitHub App, used to publish the logs artifact privately
+        required: false
+      OSAC_CI_APP_PRIVATE_KEY:
+        description: Private key of the OSAC CI GitHub App
         required: false
   # 5x/day. Offset 7 minutes past the hour, not on the hour -- GitHub
   # Actions' shared cron scheduler queues everyone's on-the-hour
@@ -51,13 +66,12 @@ on:
   workflow_dispatch:
     inputs:
       test-suite:
-        description: "Suite relative to tests/e2e (vmaas/sanity, vmaas/regression, vmaas/serial, or vmaas for all)"
+        description: "Suite relative to tests/e2e (vmaas/sanity, vmaas/serial, or vmaas for all)"
         required: false
         type: choice
         default: "vmaas/sanity"
         options:
           - "vmaas/sanity"
-          - "vmaas/regression"
           - "vmaas/serial"
           - "vmaas"
       test-filter:
@@ -65,7 +79,7 @@ on:
         required: false
         default: ""
       test-marker:
-        description: "pytest -m marker expression (e.g. sanity, regression). Empty runs all."
+        description: "pytest -m marker expression. Empty selects the marker matching test-suite."
         required: false
         default: ""
       test-infra-ref:
@@ -82,20 +96,29 @@ jobs:
       id-token: write
     uses: osac-project/osac-test-infra/.github/workflows/e2e-vmaas-full-install.yml@main
     with:
-      # PR/merge_group and schedule: full vmaas suite (sanity + regression +
-      # serial). workflow_dispatch: honor the selected input, else sanity.
+      # PR/merge queue: select the service root so root-level sanity tests are
+      # included, then use the marker as the tier cutoff. Schedule: full suite.
+      # workflow_dispatch: honor the selected input, else sanity.
       test-suite: >-
         ${{
-          inputs.test-suite != '' && inputs.test-suite ||
           inputs.sha != '' && 'vmaas' ||
           github.event_name == 'schedule' && 'vmaas' ||
+          inputs.test-suite != '' && inputs.test-suite ||
           'vmaas/sanity'
         }}
       test-filter: ${{ inputs.test-filter || '' }}
       # The generic VMaaS suite selects tests/e2e/vmaas. Netris networking
       # tests live under tests/e2e/networking/vmaas and use their own workflow.
       test-marker: >-
-        (${{ inputs.test-marker || 'sanity or regression or requires_vmaas or reference_common or reference_networking' }})
+        ${{
+          inputs.sha != '' && inputs.tier == 'full' && 'sanity or regression or requires_vmaas or reference_common or reference_networking' ||
+          inputs.sha != '' && 'sanity' ||
+          inputs.test-marker != '' && inputs.test-marker ||
+          inputs.test-suite == 'vmaas/regression' && 'regression' ||
+          inputs.test-suite == 'vmaas/serial' && 'serial' ||
+          inputs.test-suite == 'vmaas/sanity' && 'sanity' ||
+          'sanity or regression or requires_vmaas or reference_common or reference_networking'
+        }}
       # osac-installer now lives as a subdirectory of this same monorepo checkout
       # (its Chart.yaml deps resolve fulfillment-service/osac-operator/osac-aap/BMF
       # as ../../../<name> siblings within it), so a PR touching those components
@@ -142,3 +165,5 @@ jobs:
       # push when the ci-observe input is on. The reusable workflow degrades
       # to running the test without telemetry when it is empty.
       ci-observe-otlp-password: ${{ secrets.CI_OBSERVE_OTLP_PASSWORD }}
+      osac-ci-app-id: ${{ secrets.OSAC_CI_APP_ID }}
+      osac-ci-app-private-key: ${{ secrets.OSAC_CI_APP_PRIVATE_KEY }}

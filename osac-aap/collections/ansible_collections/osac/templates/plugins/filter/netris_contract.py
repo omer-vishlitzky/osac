@@ -45,11 +45,15 @@ NAME_PREFIXES = {
     "eipa_dnat": "osac-eipa-",
     "server_cluster": "osac-fd-",
     "eip_reservation": "osac-eip-",
+    "cluster_ingress_reservation": "osac-ci-",
 }
 
 PARENTS = {"virtual_network": "VirtualNetwork", "subnet": "Subnet", "external_ip_pool": "ExternalIPPool"}
 
-RESULT_KEYS = ("backend_id", "l3_vni", "network_segment", "external_ip", "dhcp_lease")
+RESULT_KEYS = (
+    "backend_id", "l3_vni", "network_segment", "external_ip", "dhcp_lease",
+    "cluster_ingress",
+)
 
 
 
@@ -141,6 +145,7 @@ def netris_contract_input(job: Any, require: Any = None) -> dict:
         "error": None,
         "resource_id": "",
         "resource_kind": "",
+        "cluster_id": "",
         "virtual_network_id": "",
         "subnet_id": "",
         "external_ip_pool_id": "",
@@ -160,6 +165,11 @@ def netris_contract_input(job: Any, require: Any = None) -> dict:
     if not _api_id(resource.get("id")):
         return fail("resource.id must be a lowercase UUID API ID")
     out["resource_id"], out["resource_kind"] = resource["id"], kind
+    if job.get("task") in ("reserve_cluster_ingress_ip", "release_cluster_ingress_ip"):
+        cluster_id = job.get("cluster_id")
+        if not _api_id(cluster_id):
+            return fail("cluster_id must be a lowercase UUID API ID")
+        out["cluster_id"] = cluster_id
     for key, parent_kind in PARENTS.items():
         snap = job.get(key)
         if snap is None:
@@ -196,7 +206,7 @@ def netris_contract_names(ids: Any) -> dict:
     vpc and vn_ipam from the VirtualNetwork, vnet and subnet_ipam from the
     Subnet, pool_ipam and pool_common_ipam from the ExternalIPPool,
     natgw_snat / eipa_dnat / server_cluster / eip_reservation from the task's
-    resource.
+    resource, and cluster_ingress_reservation from cluster_id.
     """
     ids = ids if isinstance(ids, dict) else {}
     source = {
@@ -209,6 +219,7 @@ def netris_contract_names(ids: Any) -> dict:
         "eipa_dnat": ids.get("resource_id"),
         "server_cluster": ids.get("resource_id"),
         "eip_reservation": ids.get("resource_id"),
+        "cluster_ingress_reservation": ids.get("cluster_id"),
     }
     names = {key: (NAME_PREFIXES[key] + value if _api_id(value) else "") for key, value in source.items()}
     names["pool_common_ipam"] = f"{names['pool_ipam']}-common" if names["pool_ipam"] else ""
@@ -242,6 +253,11 @@ def netris_contract_result(raw: Any) -> dict:
     lease = raw.get("dhcp_lease")
     if lease:
         out["dhcp_lease"] = {"ip_address": str(lease["ip_address"]), "mac_address": str(lease["mac_address"])}
+    cluster_ingress = raw.get("cluster_ingress")
+    if cluster_ingress:
+        if not isinstance(cluster_ingress, dict) or cluster_ingress.get("address") in (None, ""):
+            raise ValueError("cluster_ingress needs address")
+        out["cluster_ingress"] = {"address": str(cluster_ingress["address"])}
     return out
 
 
@@ -273,12 +289,14 @@ def _dhcp_range(net: Any, gateway: Any, physical: list) -> tuple | None:
 def netris_vnet_plan(job: Any, mode: Any = "gateway_ipv4") -> dict:
     """Plan the gateway and DHCP range of the V-Net of a Subnet.
 
-    Returns {error, gateway, dhcp_start, dhcp_end}; "" means none. With a
-    network type DHCP is always off (OVN-K assigns the VM addresses) and
-    ``mode`` picks the gateway: gateway_ipv4 (ipam.gateway_ipv4/prefix, the
-    default), none, or physical_first (first address of the first
-    ipam.physical_ipv4_cidrs block). Without a network type the gateway is
-    ipam.gateway_ipv4/prefix and DHCP serves the physical blocks.
+    Returns {error, gateway, dhcp_start, dhcp_end}; "" means none. DHCP
+    serves the physical blocks, for a Subnet with an EVPN network type too:
+    create_subnet enables the range at creation and repairs it on rerun,
+    while OVN-Kubernetes serves VM DHCP from the overlay range. ``mode`` picks
+    the gateway of an EVPN Subnet: gateway_ipv4 (ipam.gateway_ipv4/prefix,
+    the default), none, or physical_first (first address of the first
+    ipam.physical_ipv4_cidrs block). Without a network type, the gateway is
+    ipam.gateway_ipv4/prefix.
     """
     job = job if isinstance(job, dict) else {}
     spec = (job.get("resource") or {}).get("spec") or {}
@@ -290,6 +308,8 @@ def netris_vnet_plan(job: Any, mode: Any = "gateway_ipv4") -> dict:
     evpn = job.get("network_type") == "evpn"
     if evpn and mode not in GATEWAY_MODES:
         return _plan(f"netris_evpn_vnet_gateway_mode must be one of {', '.join(GATEWAY_MODES)}, not {str(mode)[:30]!r}")
+    if evpn and net.prefixlen > 29:
+        return _plan("EVPN requires a Subnet prefix of /29 or shorter")
     physical = []
     for block in ipam.get("physical_ipv4_cidrs") or []:
         if not _ipv4_network_ok(block) or not ipaddress.ip_network(block).subnet_of(net):
@@ -300,20 +320,20 @@ def netris_vnet_plan(job: Any, mode: Any = "gateway_ipv4") -> dict:
     if evpn and mode == "physical_first":
         if not physical:
             return _plan("ipam.physical_ipv4_cidrs is empty; the physical_first gateway needs a block")
-        first = next(physical[0].hosts())
-        if first in (net.network_address, net.broadcast_address):
+        gateway = next(physical[0].hosts())
+        if gateway in (net.network_address, net.broadcast_address):
             return _plan("the first host address of ipam.physical_ipv4_cidrs[0] is the Subnet network or broadcast address")
-        return _plan(gateway=f"{first}/{net.prefixlen}")
-    try:
-        gateway = ipaddress.ip_address(ipam.get("gateway_ipv4"))
-    except ValueError:
-        return _plan("ipam.gateway_ipv4 must be an IPv4 address")
-    if gateway.version != 4 or gateway not in net:
-        return _plan("ipam.gateway_ipv4 must be an IPv4 address inside the Subnet CIDR")
-    if gateway in (net.network_address, net.broadcast_address):
-        return _plan("ipam.gateway_ipv4 must not be the Subnet network or broadcast address")
+    else:
+        try:
+            gateway = ipaddress.ip_address(ipam.get("gateway_ipv4"))
+        except ValueError:
+            return _plan("ipam.gateway_ipv4 must be an IPv4 address")
+        if gateway.version != 4 or gateway not in net:
+            return _plan("ipam.gateway_ipv4 must be an IPv4 address inside the Subnet CIDR")
+        if gateway in (net.network_address, net.broadcast_address):
+            return _plan("ipam.gateway_ipv4 must not be the Subnet network or broadcast address")
     gateway_cidr = f"{gateway}/{net.prefixlen}"
-    if evpn or not physical:
+    if not physical:
         return _plan(gateway=gateway_cidr)
     rng = _dhcp_range(net, gateway, physical)
     if rng is None:
@@ -346,15 +366,16 @@ def _dhcp_values(gateway: dict) -> tuple[str, str]:
     return str(start).strip(), str(end).strip()
 
 
-def netris_vnet_gateway_update(detail: Any, plan: Any, keep_dhcp: bool = False) -> dict:
+def netris_vnet_gateway_update(detail: Any, plan: Any) -> dict:
     """Compare a V-Net read with a plan: {matches, body}.
 
     ``body`` is the full V-Net to PUT: the read detail with ``gateways``
     replaced by the planned gateway. The returned gateway keeps the fields of
     the existing one (ID, nested Netris 4.16 ``dhcp`` metadata) and only sets
-    prefix, dhcpEnabled and the DHCP range. With ``keep_dhcp`` the DHCP of the
-    V-Net is not compared and not changed (a Subnet with a network type: a
-    bare-metal attachment may have switched DHCP on).
+    prefix, dhcpEnabled and the DHCP range. Flat range fields are cleared when
+    DHCP is disabled; nested Netris 4.16 metadata is preserved. An EVPN Subnet
+    plans DHCP over the physical range, so a missing or drifted range is
+    repaired here too.
     """
     detail = detail if isinstance(detail, dict) else {}
     plan = plan if isinstance(plan, dict) else {}
@@ -364,11 +385,6 @@ def netris_vnet_gateway_update(detail: Any, plan: Any, keep_dhcp: bool = False) 
     if not want:
         return {"matches": not gateways, "body": {**detail, "gateways": []}}
     existing = gateways[0] if gateways and isinstance(gateways[0], dict) else {}
-    if keep_dhcp:
-        matches = len(gateways) == 1 and str(existing.get("prefix", "")).strip() == want
-        gateway = {**existing, "prefix": want}
-        gateway.setdefault("dhcpEnabled", False)
-        return {"matches": matches, "body": {**detail, "gateways": [gateway]}}
     matches = (
         len(gateways) == 1
         and str(existing.get("prefix", "")).strip() == want
@@ -381,6 +397,9 @@ def netris_vnet_gateway_update(detail: Any, plan: Any, keep_dhcp: bool = False) 
             new["dhcp"] = {**existing["dhcp"], "start": start, "end": end}
         else:
             new["dhcpStartIp"], new["dhcpEndIp"] = start, end
+    else:
+        new.pop("dhcpStartIp", None)
+        new.pop("dhcpEndIp", None)
     return {"matches": matches, "body": {**detail, "gateways": [new]}}
 
 
@@ -427,9 +446,9 @@ def netris_vnet_dhcp_update(detail: Any, job: Any) -> dict:
     """Plan DHCP over ipam.physical_ipv4_cidrs on an existing V-Net.
 
     Returns {error, matches, body, start, end}. The gateway of the V-Net is
-    kept as it is (its address starts the range, like on a Subnet without a
-    network type); ``body`` is the full V-Net to PUT. An empty or unusable
-    physical range, or a V-Net without a gateway, is an error.
+    kept as it is and its address is kept out of the range; ``body`` is the
+    full V-Net to PUT. An empty or unusable physical range, or a V-Net
+    without a gateway, is an error.
     """
     detail = detail if isinstance(detail, dict) else {}
     job = job if isinstance(job, dict) else {}
@@ -452,8 +471,9 @@ def netris_vnet_dhcp_update(detail: Any, job: Any) -> dict:
         return bad(NO_DHCP_RANGE)
     gateways = detail.get("gateways") or []
     existing = gateways[0] if gateways and isinstance(gateways[0], dict) else {}
+    gateway_prefix = existing.get("prefix", "")
     try:
-        gateway = ipaddress.ip_interface(str(existing.get("prefix", "")))
+        gateway = ipaddress.ip_interface(str(gateway_prefix))
     except ValueError:
         return bad("the V-Net has no gateway to serve DHCP from")
     if gateway.version != 4 or gateway.ip not in net:
@@ -462,8 +482,17 @@ def netris_vnet_dhcp_update(detail: Any, job: Any) -> dict:
     if rng is None:
         return bad(NO_DHCP_RANGE)
     start, end = str(rng[0]), str(rng[1])
-    update = netris_vnet_gateway_update(detail, {"gateway": str(existing["prefix"]).strip(), "dhcp_start": start, "dhcp_end": end})
-    return {"error": "", "matches": update["matches"], "body": update["body"], "start": start, "end": end}
+    update = netris_vnet_gateway_update(
+        detail,
+        {"gateway": str(gateway_prefix).strip(), "dhcp_start": start, "dhcp_end": end},
+    )
+    return {
+        "error": "",
+        "matches": update["matches"],
+        "body": update["body"],
+        "start": start,
+        "end": end,
+    }
 
 
 def netris_dhcp_lease(hosts: Any, mac: Any) -> dict:

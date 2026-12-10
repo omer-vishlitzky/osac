@@ -1,7 +1,6 @@
 import { test } from '@playwright/test';
 import { access } from 'node:fs/promises';
 
-import { tenantNameOrSkip, vmTestName } from './test_data';
 import { openAndLogin } from '../../../../libs/test-utils/src/general/open_and_login';
 import { logProgress, testStep } from '../../../../libs/test-utils/src/general/test_progress';
 import {
@@ -13,8 +12,10 @@ import {
   listVmNames,
   openVmDetailsPage,
   openVmsPage,
+  selectVmListView,
   waitForVmToBeDeleted,
 } from '../../../../libs/test-utils/src/vms.page';
+import { tenantNameOrSkip, vmTestName } from '../shared/test_data';
 
 test(`deletes VM ${vmTestName}`, async ({ page }) => {
   test.setTimeout(300_000);
@@ -45,6 +46,7 @@ test(`deletes VM ${vmTestName}`, async ({ page }) => {
   );
 
   await testStep('vm-delete', 'Open the tenant Virtual Machines page', () => openVmsPage(page));
+  await testStep('vm-delete', 'Select the VM list view', () => selectVmListView(page));
   const vmNames = await testStep('vm-delete', 'Check the tenant VM list', () => listVmNames(page));
   if (!vmNames.includes(vmTestName)) {
     if (vmNames.length === 0) {

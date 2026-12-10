@@ -35,7 +35,7 @@ describe('buildClusterCreatePayload', () => {
       metadata: { name: 'my-cluster', project: '' },
       spec: {
         ...createEmptyClusterValues().spec,
-        sshPublicKey: provisioningFieldValue('ssh-rsa AAAA'),
+        sshKey: provisioningFieldValue('tenant-ssh-key'),
         pullSecretSecret: provisioningFieldValue('pull-secret'),
         versionName: provisioningFieldValue('4-17-0'),
         nodeSetRows: provisioningFieldValue([
@@ -43,7 +43,7 @@ describe('buildClusterCreatePayload', () => {
             ...row,
             name: 'production',
             hostType: { id: 'acme_1tb', name: 'acme_1tb' },
-            size: '3',
+            size: 3,
           },
         ]),
         network: {
@@ -53,15 +53,21 @@ describe('buildClusterCreatePayload', () => {
       },
     };
 
-    expect(buildClusterCreatePayload(values, clusterCatalogItem)).toEqual({
+    expect(buildClusterCreatePayload(values)).toEqual({
       metadata: { name: 'my-cluster', project: '' },
       spec: {
         catalogItem: { id: clusterCatalogItem.id },
-        sshPublicKey: 'ssh-rsa AAAA',
+        sshKey: { name: 'tenant-ssh-key' },
         pullSecretSecret: { name: 'pull-secret' },
         version: { name: '4-17-0' },
         nodeSets: {
-          production: { baremetalInstanceType: { id: 'acme_1tb' }, size: 3 },
+          production: {
+            size: 3,
+            worker: {
+              case: 'bareMetal',
+              value: { instanceType: { id: 'acme_1tb' } },
+            },
+          },
         },
         network: {
           podCidr: '10.128.0.0/14',
@@ -71,7 +77,7 @@ describe('buildClusterCreatePayload', () => {
     });
   });
 
-  it('omits blank optional fields, version, and node sets when no valid rows exist', () => {
+  it('omits blank optional fields, version, and node sets when no rows exist', () => {
     const values = {
       ...createEmptyClusterValues(),
       catalogItemReference: { name: clusterCatalogItem.title, id: clusterCatalogItem.id },
@@ -85,7 +91,7 @@ describe('buildClusterCreatePayload', () => {
       },
     };
 
-    const payload = buildClusterCreatePayload(values, clusterCatalogItem);
+    const payload = buildClusterCreatePayload(values);
     expect(payload.spec).toEqual({
       catalogItem: { id: clusterCatalogItem.id },
       pullSecretSecret: { name: 'secret' },
@@ -94,88 +100,6 @@ describe('buildClusterCreatePayload', () => {
     expect(payload.spec).not.toHaveProperty('version');
     expect(payload.spec).not.toHaveProperty('nodeSets');
     expect(payload.spec).not.toHaveProperty('network');
-  });
-
-  it('filters out invalid node set rows from the payload', () => {
-    const row = createEmptyNodeSetRow();
-    const values = {
-      ...createEmptyClusterValues(),
-      catalogItemReference: { name: clusterCatalogItem.title, id: clusterCatalogItem.id },
-      metadata: { name: 'filtered-pools', project: '' },
-      spec: {
-        ...createEmptyClusterValues().spec,
-        pullSecretSecret: provisioningFieldValue('secret'),
-        versionName: provisioningFieldValue('4-17-0'),
-        nodeSetRows: provisioningFieldValue([
-          {
-            ...row,
-            name: 'empty-host-type',
-            hostType: { id: '', name: '' },
-            size: '3',
-          },
-          {
-            ...row,
-            name: 'zero-size',
-            hostType: { id: 'acme_1tb', name: 'acme_1tb' },
-            size: '0',
-          },
-          {
-            ...row,
-            name: 'invalid-size',
-            hostType: { id: 'acme_2tb', name: 'acme_2tb' },
-            size: 'not-a-number',
-          },
-          {
-            ...row,
-            name: 'production',
-            hostType: { id: 'acme_1tb', name: 'acme_1tb' },
-            size: '3',
-          },
-          {
-            ...row,
-            name: 'development',
-            hostType: { id: 'acme_1tb', name: 'acme_1tb' },
-            size: '2',
-          },
-        ]),
-        network: { podCidr: provisioningFieldValue(''), serviceCidr: provisioningFieldValue('') },
-      },
-    };
-
-    const payload = buildClusterCreatePayload(values, clusterCatalogItem);
-    expect(payload.spec?.nodeSets).toEqual({
-      production: { baremetalInstanceType: { id: 'acme_1tb' }, size: 3 },
-      development: { baremetalInstanceType: { id: 'acme_1tb' }, size: 2 },
-    });
-  });
-
-  it('preserves __proto__ as a node set name in the payload', () => {
-    const values = {
-      ...createEmptyClusterValues(),
-      catalogItemReference: { name: clusterCatalogItem.title, id: clusterCatalogItem.id },
-      metadata: { name: 'proto-pool', project: '' },
-      spec: {
-        ...createEmptyClusterValues().spec,
-        pullSecretSecret: provisioningFieldValue('secret'),
-        versionName: provisioningFieldValue('4-17-0'),
-        nodeSetRows: provisioningFieldValue([
-          {
-            ...createEmptyNodeSetRow(),
-            name: '__proto__',
-            hostType: { id: 'acme_1tb', name: 'acme_1tb' },
-            size: '3',
-          },
-        ]),
-        network: { podCidr: provisioningFieldValue(''), serviceCidr: provisioningFieldValue('') },
-      },
-    };
-
-    const nodeSets = buildClusterCreatePayload(values, clusterCatalogItem).spec?.nodeSets;
-    expect(Object.keys(nodeSets ?? {})).toContain('__proto__');
-    expect(nodeSets?.['__proto__']).toEqual({
-      baremetalInstanceType: { id: 'acme_1tb' },
-      size: 3,
-    });
   });
 
   it('omits networkAttachment when useDefaultNetwork is true', () => {
@@ -195,7 +119,7 @@ describe('buildClusterCreatePayload', () => {
       },
     };
 
-    const payload = buildClusterCreatePayload(values, clusterCatalogItem);
+    const payload = buildClusterCreatePayload(values);
     expect(payload.spec).not.toHaveProperty('networkAttachment');
   });
 
@@ -216,7 +140,7 @@ describe('buildClusterCreatePayload', () => {
       },
     };
 
-    const payload = buildClusterCreatePayload(values, clusterCatalogItem);
+    const payload = buildClusterCreatePayload(values);
     expect(payload.spec).not.toHaveProperty('networkAttachment');
   });
 
@@ -240,11 +164,14 @@ describe('buildClusterCreatePayload', () => {
       },
     };
 
-    const payload = buildClusterCreatePayload(values, clusterCatalogItem);
+    const payload = buildClusterCreatePayload(values);
     expect(payload.spec?.networkAttachment).toEqual({
       subnet: { id: 'my-subnet' },
       securityGroups: [{ id: 'sg-1' }, { id: 'sg-2' }],
     });
+    expect(payload.spec).not.toHaveProperty('networkAttachments');
+    expect(payload.spec?.networkAttachment).not.toHaveProperty('interface');
+    expect(payload.spec?.networkAttachment).not.toHaveProperty('primary');
   });
 
   it('leaves security group selection to the server when none is chosen', () => {
@@ -273,7 +200,7 @@ describe('buildClusterCreatePayload', () => {
       },
     };
 
-    const payload = buildClusterCreatePayload(values, clusterCatalogItem);
+    const payload = buildClusterCreatePayload(values);
     expect(payload.spec?.autoExternalIpAttachment).toBe(true);
   });
 
@@ -289,7 +216,7 @@ describe('buildClusterCreatePayload', () => {
       },
     };
 
-    const payload = buildClusterCreatePayload(values, clusterCatalogItem);
+    const payload = buildClusterCreatePayload(values);
     expect(payload.spec?.autoExternalIpAttachment).toBe(false);
   });
 
@@ -308,7 +235,7 @@ describe('buildClusterCreatePayload', () => {
       },
     };
 
-    expect(buildClusterCreatePayload(values, clusterCatalogItem).metadata).toEqual({
+    expect(buildClusterCreatePayload(values).metadata).toEqual({
       name: 'my-cluster',
       project,
     });
@@ -328,7 +255,7 @@ describe('buildClusterCreatePayload — locked catalog fields', () => {
       },
     };
 
-    const payload = buildClusterCreatePayload(values, clusterCatalogItem);
+    const payload = buildClusterCreatePayload(values);
     expect(payload.spec).not.toHaveProperty('version');
     expect(payload.spec?.pullSecretSecret).toEqual({ name: 'secret' });
   });
@@ -345,7 +272,7 @@ describe('buildClusterCreatePayload — locked catalog fields', () => {
       },
     };
 
-    expect(buildClusterCreatePayload(values, clusterCatalogItem).spec?.version).toEqual({
+    expect(buildClusterCreatePayload(values).spec?.version).toEqual({
       name: '4-20-0',
     });
   });
@@ -358,14 +285,14 @@ describe('buildClusterCreatePayload — locked catalog fields', () => {
       spec: {
         ...createEmptyClusterValues().spec,
         pullSecretSecret: provisioningFieldValue('secret'),
-        sshPublicKey: provisioningFieldValue('ssh-ed25519 AAAA', true),
+        sshKey: provisioningFieldValue('tenant-ssh-key', true),
         nodeSetRows: provisioningFieldValue(
           [
             {
               ...createEmptyNodeSetRow(),
               name: 'workers',
               hostType: { id: 'bmit-worker', name: 'worker' },
-              size: '2',
+              size: 2,
             },
           ],
           true,
@@ -378,8 +305,8 @@ describe('buildClusterCreatePayload — locked catalog fields', () => {
       },
     };
 
-    const payload = buildClusterCreatePayload(values, clusterCatalogItem);
-    expect(payload.spec).not.toHaveProperty('sshPublicKey');
+    const payload = buildClusterCreatePayload(values);
+    expect(payload.spec).not.toHaveProperty('sshKey');
     expect(payload.spec).not.toHaveProperty('nodeSets');
     expect(payload.spec).not.toHaveProperty('network');
     expect(payload.spec).not.toHaveProperty('autoExternalIpAttachment');
@@ -405,7 +332,7 @@ describe('buildClusterCreatePayload — locked catalog fields', () => {
       },
     };
 
-    const payload = buildClusterCreatePayload(values, clusterCatalogItem);
+    const payload = buildClusterCreatePayload(values);
     expect(payload.spec).not.toHaveProperty('pullSecretSecret');
     expect(payload.spec).not.toHaveProperty('networkAttachment');
   });

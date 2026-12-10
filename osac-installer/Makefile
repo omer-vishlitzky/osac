@@ -13,12 +13,12 @@
 #   make install-osac    PLATFORM=kind|openshift  PROFILE=dev|dev-full|vmaas-ci|bmaas-ci|bmaas-netbox-ci|caas-ci|full-ci  NS=osac
 #   make uninstall-osac  PLATFORM=kind|openshift  PROFILE=dev|dev-full|vmaas-ci|bmaas-ci|bmaas-netbox-ci|caas-ci|full-ci  NS=osac
 #   make uninstall-infra PLATFORM=kind|openshift  PROFILE=dev|dev-full|vmaas-ci|bmaas-ci|bmaas-netbox-ci|caas-ci|full-ci  NS=osac
-#   make test            PLATFORM=kind|openshift  PROFILE=dev|dev-full|vmaas-ci|bmaas-ci|bmaas-netbox-ci|caas-ci|full-ci  NS=osac  SUITE=all|fulfillment|compute-storage|operator|bmf
+#   make test            PLATFORM=kind|openshift  PROFILE=dev|dev-full|vmaas-ci|bmaas-ci|bmaas-netbox-ci|caas-ci|full-ci  NS=osac  SUITE=all|fulfillment|compute-storage|operator|bmf|bmf-netbox|caas
 #
 # PROFILE=dev-full (kind only) is a superset of dev: it runs the same chart-based
 # control plane, then layers on the full local dev stack (KubeVirt/CDI/Multus, AWX,
 # UI, seeded catalog) via scripts/dev-full/. It needs a rootful container runtime
-# (Linux: rootful podman or Docker; macOS: Docker Desktop) and /dev/kvm on Linux —
+# (Linux: rootful podman or Docker; macOS: Docker Desktop or Colima) and /dev/kvm on Linux —
 # see scripts/dev-full/kind-runtime.sh and README.md.
 #
 # Helm chart management (no parameters required):
@@ -30,19 +30,51 @@ SHELL := /usr/bin/env bash -o pipefail
 .SHELLFLAGS := -ec
 
 # Extra helm --set/--set-string args appended to the OSAC chart command.
+# This variable and the caller-supplied values lists below are data, never
+# command text: each value is frozen verbatim -- Make-side references such
+# as DRY_RUN_HELM_FLAGS below read the frozen text without expanding Make
+# expressions in it -- and exported. Recipes parse it into the ARGV array
+# with split_argv from the environment, so shell metacharacters in a
+# caller value reach Helm as argument text instead of executing, while
+# quotes and backslashes still group a value that contains spaces into one
+# argument. The array is expanded with the ${ARGV[@]+...} form so an empty
+# list stays valid under `set -u` on every supported bash.
+#
+# INFRA_HELM_ARGS, INSTANCE_HELM_ARGS, and DEVSTACK_HELM_ARGS are outside
+# that guarantee. Their plain `:=` defaults ignore the environment, so
+# they hold Makefile-assembled profile values unless a caller overrides
+# one on the command line, and Make expands them into the recipe text as
+# it always has. Only the caller's own command line can set them.
 EXTRA_HELM_ARGS ?=
+override EXTRA_HELM_ARGS := $(value EXTRA_HELM_ARGS)
+export EXTRA_HELM_ARGS
 # Optional PEM CA bundle file for Keycloak's external OIDC identity providers.
+# Freeze the caller value verbatim before exporting it, like EXTRA_HELM_ARGS:
+# exporting a recursive variable makes Make expand a value such as
+# 'ca$(shell ...).pem', while the validator and Helm must receive the caller's
+# literal path.
 OIDC_IDP_CA_FILE ?=
+override OIDC_IDP_CA_FILE := $(value OIDC_IDP_CA_FILE)
 export OIDC_IDP_CA_FILE
 OIDC_IDP_CA_HELM_ARGS = $(if $(strip $(OIDC_IDP_CA_FILE)),--set-file keycloak.oidcIdpTrust.caPem="$${OIDC_IDP_CA_FILE}")
 FULFILLMENT_GINKGO_ARGS ?=
+FULFILLMENT_SERVICE_ONLY_VALUES = --set service.images.service.repository=localhost/fulfillment-service --set service.images.service.tag=it --set service.images.service.pullPolicy=Never --set service.controller.sync=false --set operator.enabled=false --set global.networking.provisioningEnabled=false --set global.quota.enabled=true $(MCP_TEST_HELM_ARGS) $(METERING_IT_IMAGE_ARGS)
+FULFILLMENT_SERVICE_ONLY_ARGS = $(call fulfillment-json-report,service-only) $(call junit-report,service-only) --timeout 1h30m --skip 'Networking with operator|ComputeInstance storage handoff' $(FULFILLMENT_GINKGO_ARGS) it
 FULFILLMENT_IT_REPORT_DIR ?=
 fulfillment-json-report = $(if $(strip $(FULFILLMENT_IT_REPORT_DIR)),--json-report="$(abspath $(FULFILLMENT_IT_REPORT_DIR)/$(1).json)")
+# Optional JUnit output, same contract as the JSON reports above: one file
+# per ginkgo phase (<dir>/<phase>.xml), written only when the directory is
+# set. CI passes it in and merges the phase files into the run's single
+# junit.xml log bundle; the phases of one suite share Ginkgo's suite
+# description, so the phase file names carry which phase ran which specs.
+JUNIT_REPORT_DIR ?=
+junit-report = $(if $(strip $(JUNIT_REPORT_DIR)),--junit-report="$(abspath $(JUNIT_REPORT_DIR)/$(1).xml)")
 MCP_TEST_ENABLED ?= false
 
 ifeq ($(MCP_TEST_ENABLED),true)
 MCP_TEST_HELM_ARGS := --set service.mcp.enabled=true --set-string service.mcp.externalHostname=mcp.osac.localhost --set service.mcp.externalPort=8443
 MCP_TEST_URL := https://mcp.osac.localhost:8443
+MCP_SCOPE_UPGRADE_HELM_ARGS := --set keycloak.devFixtures.enabled=false
 endif
 DRY_RUN ?= 0
 DRY_RUN_HELM_FLAGS := $(filter --%,$(EXTRA_HELM_ARGS))
@@ -52,22 +84,89 @@ REMOTE_STORAGE_CLASS ?= lvms-vg1
 REMOTE_KUBECONFIG_SECRET_NAME ?= osac-remote-kubeconfig
 REMOTE_KUBECONFIG_SECRET_KEY ?= kubeconfig
 # Freeze command-line values without expanding Make expressions in them. The
-# shell scripts validate them before using them, and the Helm args below are
-# built as a quoted Bash array.
+# gate's validate_remote_kubeconfig_secret check (and install-osac's re-check)
+# receive them through the environment and validate them before the shared
+# Helm args below are expanded; the DNS-subdomain and Secret-key grammars
+# cannot produce shell metacharacters, so the shell expands those references
+# as a word list.
 override REMOTE_KUBECONFIG_SECRET_NAME := $(value REMOTE_KUBECONFIG_SECRET_NAME)
 override REMOTE_KUBECONFIG_SECRET_KEY := $(value REMOTE_KUBECONFIG_SECRET_KEY)
 export REMOTE_KUBECONFIG_SECRET_NAME REMOTE_KUBECONFIG_SECRET_KEY
+# REMOTE_API_ADDRESS is caller-supplied and is read by the parse-time
+# multicluster conditionals below and by install recipes, so it is frozen
+# verbatim before either runs: a Make expression in the value must not
+# execute at parse time. The https check reads it from the exported
+# environment rather than from Make expansion into recipe text.
+override REMOTE_API_ADDRESS := $(value REMOTE_API_ADDRESS)
+export REMOTE_API_ADDRESS
+# NS is validated through the exported environment -- never through Make
+# expansion into command text -- so a value carrying shell metacharacters
+# cannot execute. Freezing the value verbatim (like the identifiers above)
+# also keeps Make expressions such as $(shell ...) from running at
+# expansion time, before validation can reject the value. Every target
+# that interpolates NS validates it first through the validate-ns
+# prerequisite (the gate reuses it), so a value that reaches any recipe
+# text is namespace-safe. The freeze sits outside the MAKECMDGOALS gate
+# above because make auto-exports command-line variables by expanding
+# them: a goal the gate does not cover (install-dry-run,
+# prepare-remote-cluster, validate-ns itself) would otherwise run the
+# expressions in an unvalidated NS at recipe-launch time.
+override NS := $(value NS)
+export NS
+# REMOTE_KUBECONFIG is caller-supplied and read by the parse-time
+# multicluster conditionals and by the REMOTE_CLUSTER_HELM_ARGS below, and
+# install-multicluster/prepare-remote-cluster pass it to sub-makes. Freeze
+# it verbatim before any of those run so a Make expression in the value
+# cannot execute at parse or export time; recipes read it from the exported
+# environment instead of Make expansion into shell text. It has no
+# Make-level default, so an unconditional freeze is safe.
+override REMOTE_KUBECONFIG := $(value REMOTE_KUBECONFIG)
+export REMOTE_KUBECONFIG
+# Freeze caller-supplied kubeconfig paths before any parse-time shell calls.
+# Make exports command-line variables to those calls and expands recursive values.
+ifneq ($(filter command line environment override,$(origin KUBECONFIG)),)
+override KUBECONFIG := $(value KUBECONFIG)
+endif
+ifeq ($(origin KIND_KUBECONFIG),command line)
+override KIND_KUBECONFIG := $(value KIND_KUBECONFIG)
+endif
+
+# oc names the kubeconfig file in its own errors, and that path can carry
+# user or customer names while this output reaches terminals and CI logs.
+# The cluster lookups under $(shell ...) capture stdout only, so their stderr
+# would otherwise pass straight through. Each lookup feeds a value-free guard
+# that names the remedy ("Is oc logged in?"), which is all the caller needs.
+OC_QUERY_STDERR := 2>/dev/null
+
+# Remote-cluster kubeconfig Helm flags, shared by the input-validation gate's
+# osac-chart render and install-osac's upgrade so both see the same merged
+# values. They only name Secret metadata; the kubeconfig file itself is
+# staged by scripts/stage-remote-cluster-secret.sh at install time. The
+# identifiers stay shell references resolved from the exported, validated
+# environment, so the recipe text make echoes -- and any failure that
+# quotes it -- carries the variable names, never the identifier values.
+REMOTE_CLUSTER_HELM_ARGS :=
+ifneq ($(strip $(REMOTE_KUBECONFIG)),)
+REMOTE_CLUSTER_HELM_ARGS := \
+	--set-string operator.remoteClusterKubeconfig=/var/run/secrets/remote/$${REMOTE_KUBECONFIG_SECRET_KEY} \
+	--set-string operator.remoteClusterKubeconfigSecretName=$${REMOTE_KUBECONFIG_SECRET_NAME} \
+	--set-string operator.remoteClusterKubeconfigSecretKey=$${REMOTE_KUBECONFIG_SECRET_KEY} \
+	--set-string aap.configAsCode.remoteClusterKubeconfigSecretName=$${REMOTE_KUBECONFIG_SECRET_NAME} \
+	--set-string aap.configAsCode.remoteClusterKubeconfigSecretKey=$${REMOTE_KUBECONFIG_SECRET_KEY}
+endif
 
 # Work around HTTP/2 stream resets from proxy.golang.org during container
 # builds (see osac-test-infra#543).  Override with `make test GODEBUG=` to
 # disable, or set a different value to experiment.
 GODEBUG ?= http2client=0
 TOPOLVM_BACKING_SIZE ?= 20G
+# Ordinary Kind suites use placeholders; native-provider suites supply their APIs.
+KIND_FAKE_CRDS ?= true
 
 # -- Fail-fast parameter validation ------------------------------------
 # Guards fire at parse time, gated by MAKECMDGOALS so `make help` works.
 
-ALL_TARGETS := install install-multicluster uninstall install-infra uninstall-infra install-osac uninstall-osac install-devstack kind-load-images test
+ALL_TARGETS := install install-multicluster uninstall install-infra uninstall-infra install-osac uninstall-osac install-devstack kind-build-load-images validate-inputs kind-load-images test test-platform-images
 
 ifneq ($(filter $(ALL_TARGETS),$(MAKECMDGOALS)),)
 ifndef PLATFORM
@@ -120,6 +219,14 @@ ifndef REMOTE_KUBECONFIG
 $(error REMOTE_KUBECONFIG is required (workload cluster kubeconfig))
 endif
 endif
+ifneq ($(filter install-devstack,$(MAKECMDGOALS)),)
+ifneq ($(PLATFORM),kind)
+$(error install-devstack requires PLATFORM=kind)
+endif
+ifneq ($(PROFILE),dev-full)
+$(error install-devstack requires PROFILE=dev-full)
+endif
+endif
 ifneq ($(filter install-osac,$(MAKECMDGOALS)),)
 ifneq ($(strip $(REMOTE_KUBECONFIG)$(REMOTE_API_ADDRESS)),)
 ifneq ($(PLATFORM),openshift)
@@ -151,10 +258,15 @@ endif
 SUITE_TARGETS := test
 ifneq ($(filter $(SUITE_TARGETS),$(MAKECMDGOALS)),)
 ifndef SUITE
-$(error SUITE is required (all|fulfillment|compute-storage|operator|bmf))
+$(error SUITE is required (all|fulfillment|compute-storage|operator|bmf|bmf-netbox|caas))
 endif
-ifeq ($(filter $(SUITE),all fulfillment compute-storage operator bmf),)
-$(error SUITE=$(SUITE) is invalid; must be all, fulfillment, compute-storage, operator, or bmf)
+ifeq ($(filter $(SUITE),all fulfillment compute-storage operator bmf bmf-netbox caas),)
+$(error SUITE=$(SUITE) is invalid; must be all, fulfillment, compute-storage, operator, bmf, bmf-netbox, or caas)
+endif
+ifeq ($(SUITE),caas)
+ifneq ($(PLATFORM)/$(PROFILE)/$(NS),kind/dev/osac)
+$(error SUITE=caas requires PLATFORM=kind PROFILE=dev NS=osac)
+endif
 endif
 ifeq ($(MCP_TEST_ENABLED),true)
 ifneq ($(PLATFORM),kind)
@@ -182,14 +294,30 @@ OSAC_CHART     := $(CHARTS)/osac
 # docs/guides/installation/helm-deployment-guide.md's Phase 2 section.
 OSAC_CHART_OCI_REF ?=
 OSAC_CHART_OCI_VERSION ?=
+# Both are caller-supplied: freeze them verbatim so a Make expression in a
+# value cannot execute at parse or export time, and export them so the
+# validation and every render/install recipe reads them from the shell
+# environment (quoted) rather than through Make expansion into command text.
+# The parse-time conditionals below still test their presence.
+override OSAC_CHART_OCI_REF := $(value OSAC_CHART_OCI_REF)
+override OSAC_CHART_OCI_VERSION := $(value OSAC_CHART_OCI_VERSION)
+export OSAC_CHART_OCI_REF OSAC_CHART_OCI_VERSION
 # Runtime supplies hostnames and credentials; use the minimal CI fixture for
 # local chart checks without loosening the required-values schema.
 HELM_VALIDATION_VALUES := $(OSAC_CHART)/ci/default-values.yaml
+# Command-line variables are auto-exported, and GNU Make 4.4+ expands every
+# exported variable when it builds the environment for a parse-time
+# $(shell ...) call. Suppress the export of the caller-supplied values lists
+# until their freeze block below, so a Make expression in a caller value
+# cannot run during these dependency lookups; the freeze block re-exports
+# both.
+unexport INFRA_VALUES_EXTRA INSTANCE_VALUES_EXTRA
 # One archive and repository per external subchart declared in the chart's
 # Chart.yaml; both lists are derived, so adding a dependency to osac-infra or
 # osac-devstack requires no Makefile change.
 INFRA_DEP_ARCHIVES := $(shell awk '/^dependencies:/ {deps = 1; next} deps && /^  - name:/ {dep = $$3} deps && /^    version:/ {gsub(/"/, ""); print "$(INFRA_CHART)/charts/" dep "-" $$2 ".tgz"} deps && /^[^ ]/ {deps = 0}' $(INFRA_CHART)/Chart.yaml)
 INFRA_DEP_REPOS := $(shell awk '/^dependencies:/ {deps = 1; next} deps && /^  - name:/ {dep = $$3} deps && /^    repository:/ {gsub(/"/, ""); if ($$2 ~ /^https/) print dep "=" $$2} deps && /^[^ ]/ {deps = 0}' $(INFRA_CHART)/Chart.yaml)
+DEVSTACK_DEP_ARCHIVES := $(shell awk '/^dependencies:/ {deps = 1; next} deps && /^  - name:/ {dep = $$3} deps && /^    version:/ {gsub(/"/, ""); version = $$2} deps && /^    repository:/ {gsub(/"/, ""); if ($$2 ~ /^https/) print "$(CHARTS)/osac-devstack/charts/" dep "-" version ".tgz"} deps && /^[^ ]/ {deps = 0}' $(CHARTS)/osac-devstack/Chart.yaml)
 DEVSTACK_DEP_REPOS := $(shell awk '/^dependencies:/ {deps = 1; next} deps && /^  - name:/ {dep = $$3} deps && /^    repository:/ {gsub(/"/, ""); if ($$2 ~ /^https/) print dep "=" $$2} deps && /^[^ ]/ {deps = 0}' $(CHARTS)/osac-devstack/Chart.yaml)
 # The osac chart only has local file:// dependencies; ignore user Helm repos.
 LOCAL_HELM_REPOSITORY_CONFIG := /dev/null
@@ -228,12 +356,42 @@ else ifdef PROFILE
 INFRA_VALUES    := values/$(PROFILE)/infra.yaml
 INSTANCE_VALUES := values/$(PROFILE)/instance.yaml
 endif
+
+# install-multicluster's recipe passes the multicluster infra overlay to its
+# recursive install-infra; the gate must see the same effective values, or an
+# invalid overlay would only surface after prepare-remote-cluster has already
+# changed the remote workload cluster. `override` keeps the append even when
+# INFRA_VALUES_EXTRA is set on the command line, matching the install's
+# unconditional overlay.
+ifneq ($(filter install-multicluster,$(MAKECMDGOALS)),)
+override INFRA_VALUES_EXTRA += -f values/vmaas-ci/multicluster-infra.yaml
+endif
+
+# Caller-supplied values lists are data, never command text. Freezing the
+# final value verbatim (after every profile assignment and the multicluster
+# append above) means no Make expression in a command-line or environment
+# value expands -- including at export time -- and recipes word-split
+# $${INFRA_VALUES_EXTRA}/$${INSTANCE_VALUES_EXTRA} from the environment,
+# so shell command syntax in a caller value reaches Helm as argument text
+# instead of executing. Their export is suppressed before the first
+# parse-time $(shell ...) call above, so this freeze is what first makes
+# the frozen value exportable. These lists still expand unquoted, so
+# pathname patterns (*, ?, [) glob against the working directory and a
+# leading ~ is not expanded; pass expanded paths. Makefile-authored profile
+# values contain no Make expressions, so freezing them is a no-op.
+override INFRA_VALUES_EXTRA := $(value INFRA_VALUES_EXTRA)
+export INFRA_VALUES_EXTRA
+override INSTANCE_VALUES_EXTRA := $(value INSTANCE_VALUES_EXTRA)
+export INSTANCE_VALUES_EXTRA
+
 # Kind cluster create/delete routing. dev-full needs a rootful runtime (KubeVirt
 # chowns /dev/kvm), so it goes through the cross-platform wrapper. Apple Silicon
 # also uses the wrapper for both Kind profiles, keeping image build/load and Kind
 # provider selection aligned.
 KIND_RUNTIME := scripts/dev-full/kind-runtime.sh
 KIND_ARM64_CLI_IMAGE := quay.io/openshift/origin-cli:4.20.0
+KIND_AAP_CLI_IMAGE := quay.io/openshift/origin-cli:4.19
+KIND_FEDORA_IMAGE := localhost/osac-dev/fedora-arm64:pci-nomsi-v1
 
 # quay.io/openshift/origin-cli:4.20.0 has no arm64 manifest. On Apple Silicon,
 # build a compatible local image with the same tag so every chart can continue
@@ -244,18 +402,28 @@ DEVSTACK_HELM_ARGS :=
 DEVSTACK_CLUSTER_CHECK :=
 ifeq ($(PLATFORM)/$(PROFILE),kind/dev-full)
 ifeq ($(HOST_IS_MAC_ARM),true)
-DEVSTACK_HELM_ARGS := --set arm64VmCompatibility.enabled=true
+DEVSTACK_HELM_ARGS := --set arm64VmCompatibility.enabled=true \
+	--set-string 'catalog.diskImages[0].name=fedora-mac-arm64' \
+	--set-string 'catalog.diskImages[0].sourceRef=$(KIND_FEDORA_IMAGE)' \
+	--set-json 'catalog.diskImages[0].architecture=["ARCHITECTURE_ARM64"]'
 DEVSTACK_CLUSTER_CHECK := scripts/dev-full/check-cluster-compatibility.sh
 endif
 endif
 # Apple Silicon and dev-full use the runtime wrapper. Plain non-macOS dev
 # keeps its existing direct Kind/container-tool behavior.
 KIND_RUNTIME_REQUIRED := $(if $(filter true,$(HOST_IS_MAC_ARM)),true,$(if $(filter dev-full,$(PROFILE)),true,false))
+KIND_REQUIRE_UV := false
+ifeq ($(PLATFORM)/$(PROFILE),kind/dev-full)
+ifeq ($(HOST_IS_MAC_ARM),true)
+KIND_REQUIRE_UV := true
+endif
+endif
 
 ifeq ($(PLATFORM)/$(PROFILE)/$(KIND_RUNTIME_REQUIRED),kind/dev/false)
 ifeq ($(strip $(KIND_EXPERIMENTAL_PROVIDER)),)
 ifneq ($(shell command -v podman 2>/dev/null),)
-override export KIND_EXPERIMENTAL_PROVIDER := podman
+override KIND_EXPERIMENTAL_PROVIDER := podman
+export KIND_EXPERIMENTAL_PROVIDER
 endif
 endif
 endif
@@ -297,6 +465,7 @@ endif
 KIND_RUNTIME_ENV := KIND_PROFILE=$(PROFILE) \
 	KIND_OSAC_NAMESPACE=$(NS) \
 	TOPOLVM_BACKING_SIZE=$(TOPOLVM_BACKING_SIZE) \
+	KIND_REQUIRE_UV=$(KIND_REQUIRE_UV) \
 	$(if $(KIND_RUNTIME_PROVIDER),KIND_EXPERIMENTAL_PROVIDER=$(KIND_RUNTIME_PROVIDER))
 KIND_RUNTIME_CMD := $(KIND_RUNTIME_ENV) $(KIND_RUNTIME)
 KIND_CLUSTER_NAME ?= osac-dev
@@ -312,43 +481,47 @@ KIND_KUBECONFIG := $(HOME)/.kube/$(KIND_CLUSTER_NAME)-kind-root.kubeconfig
 else
 KIND_KUBECONFIG := $(HOME)/.kube/$(KIND_CLUSTER_NAME)-kind.kubeconfig
 endif
-# Use the caller's KUBECONFIG if they set a non-empty one, otherwise the kind file.
-# `?=` is not enough: a shell that exports KUBECONFIG= (empty-but-defined) would keep
-# it empty and helm/kubectl would fall back to localhost:8080. `$(or ...)` skips empty.
-export KUBECONFIG := $(or $(KUBECONFIG),$(KIND_KUBECONFIG))
+export KIND_KUBECONFIG
+# Kind installs use the exported file and the context for the selected cluster.
+ifeq ($(PLATFORM),kind)
+KIND_INSTALL_TARGET = --kubeconfig "$$KIND_KUBECONFIG"
+INSTALL_HELM_TARGET = $(KIND_INSTALL_TARGET) --kube-context "kind-$(KIND_CLUSTER_NAME)"
+KIND_KUBECTL_TARGET = $(KIND_INSTALL_TARGET) --context "kind-$(KIND_CLUSTER_NAME)"
+endif
+# Use the caller's KUBECONFIG if they set a non-empty one. An empty-but-defined
+# value still gets a default, because a shell that exports KUBECONFIG= would
+# otherwise leave helm/kubectl on localhost:8080. The default is the kind file
+# for PLATFORM=kind and ~/.kube/config otherwise, so an OpenShift caller keeps
+# the path oc and helm would use on their own instead of a kind file that may
+# not exist. A caller value was frozen verbatim above, under an origin guard;
+# here it is only compared through $(value ...) so a Make expression in it
+# cannot expand. The defaults need override because the frozen value carries
+# origin "override", which a plain assignment cannot replace.
+KUBECONFIG_DEFAULTED := $(if $(strip $(value KUBECONFIG)),false,true)
+ifeq ($(KUBECONFIG_DEFAULTED),true)
+ifeq ($(PLATFORM),kind)
+override KUBECONFIG := $(KIND_KUBECONFIG)
+else
+override KUBECONFIG := $(HOME)/.kube/config
+endif
+endif
+export KUBECONFIG
 
+# These local image references match the dev-full chart values.
+KIND_FULFILLMENT_IMAGE := ghcr.io/osac-project/fulfillment-service:latest
+KIND_OPERATOR_IMAGE := ghcr.io/osac-project/osac-operator:latest
+KIND_METERING_IMAGE := ghcr.io/osac-project/metering-service:latest
+KIND_AAP_IMAGE := ghcr.io/osac-project/osac-aap:latest
 # UI has no component Makefile, so the installer keeps its local image reference.
 KIND_UI_IMAGE := ghcr.io/osac-project/osac-ui:latest
 KIND_LOAD_IMAGE_SCRIPT ?= $(abspath scripts/dev-full/kind-load-image.sh)
-define kind-load-ui-image
+define kind-load-local-image
 	$(KIND_RUNTIME_ENV) NS="$(NS)" \
-	KIND_CLUSTER_NAME="$(KIND_CLUSTER_NAME)" KUBECONFIG="$(KUBECONFIG)" \
+	KIND_CLUSTER_NAME="$(KIND_CLUSTER_NAME)" KUBECONFIG="$${KUBECONFIG}" \
 	CONTAINER_TOOL="$(CONTAINER_TOOL)" "$(KIND_LOAD_IMAGE_SCRIPT)" "$(1)"
 endef
 
-define kind-load-image
-	@if [ "$(KIND_RUNTIME_REQUIRED)" = "true" ]; then \
-		tmpfile=$$(mktemp /tmp/kind-image-XXXXXX.tar); \
-		trap 'rm -f "$$tmpfile"' EXIT; \
-		$(KIND_RUNTIME_CMD) container save $(1) > "$$tmpfile"; \
-		$(KIND_RUNTIME_CMD) load image-archive "$$tmpfile" --name $(KIND_CLUSTER_NAME); \
-	elif [ "$$(basename $(CONTAINER_TOOL))" = "podman" ]; then \
-		tmpfile=$$(mktemp /tmp/kind-image-XXXXXX.tar); \
-		trap 'rm -f "$$tmpfile"' EXIT; \
-		$(CONTAINER_TOOL) save $(1) -o "$$tmpfile"; \
-		kind load image-archive "$$tmpfile" --name $(KIND_CLUSTER_NAME); \
-	else \
-		kind load docker-image $(1) --name $(KIND_CLUSTER_NAME); \
-	fi
-endef
-
-define kind-container-build
-	@if [ "$(KIND_RUNTIME_REQUIRED)" = "true" ]; then \
-		$(KIND_RUNTIME_CMD) container build $(1); \
-	else \
-		$(CONTAINER_TOOL) build $(1); \
-	fi
-endef
+include scripts/kind-images.mk
 
 # -- Help --------------------------------------------------------------
 
@@ -359,93 +532,157 @@ help: ## Display this help
 ##@ Entity: Local Kind Images
 
 .PHONY: kind-load-images
-kind-load-images: ## Load previously built dev-full images into Kind (PLATFORM=kind PROFILE=dev-full NS= required)
+kind-load-images: validate-ns ## Load previously built dev-full images into Kind (PLATFORM=kind PROFILE=dev-full NS= required)
 	@if [ "$(PLATFORM)/$(PROFILE)" != "kind/dev-full" ]; then \
 		echo "ERROR: kind-load-images requires PLATFORM=kind PROFILE=dev-full" >&2; exit 1; \
 	fi
-	$(MAKE) -C ../fulfillment-service kind-load-image NS=$(NS) KIND_CLUSTER_NAME=$(KIND_CLUSTER_NAME) CONTAINER_TOOL=$(CONTAINER_TOOL)
-	$(MAKE) -C ../osac-operator kind-load-image NS=$(NS) KIND_CLUSTER_NAME=$(KIND_CLUSTER_NAME) CONTAINER_TOOL=$(CONTAINER_TOOL)
-	$(MAKE) -C ../osac-aap kind-load-image NS=$(NS) KIND_CLUSTER_NAME=$(KIND_CLUSTER_NAME) CONTAINER_TOOL=$(CONTAINER_TOOL)
-	$(call kind-load-ui-image,$(KIND_UI_IMAGE))
+	$(MAKE) -C ../fulfillment-service kind-load-image IMG=$(KIND_FULFILLMENT_IMAGE) NS=$(NS) KIND_CLUSTER_NAME=$(KIND_CLUSTER_NAME) CONTAINER_TOOL=$(CONTAINER_TOOL)
+	$(MAKE) -C ../osac-operator kind-load-image IMG=$(KIND_OPERATOR_IMAGE) NS=$(NS) KIND_CLUSTER_NAME=$(KIND_CLUSTER_NAME) CONTAINER_TOOL=$(CONTAINER_TOOL)
+	$(MAKE) -C ../osac-aap kind-load-image IMG=$(KIND_AAP_IMAGE) NS=$(NS) KIND_CLUSTER_NAME=$(KIND_CLUSTER_NAME) CONTAINER_TOOL=$(CONTAINER_TOOL)
+	$(call kind-load-local-image,$(KIND_METERING_IMAGE))
+	$(call kind-load-local-image,$(KIND_UI_IMAGE))
+
+.PHONY: kind-build-load-images
+kind-build-load-images: ## Build and load dev-full images into Kind (PLATFORM=kind PROFILE=dev-full NS= required)
+	@if [ "$(PLATFORM)/$(PROFILE)" != "kind/dev-full" ]; then \
+		echo "ERROR: kind-build-load-images requires PLATFORM=kind PROFILE=dev-full" >&2; exit 1; \
+	fi
+	$(MAKE) -C ../fulfillment-service image-build IMG=$(KIND_FULFILLMENT_IMAGE) CONTAINER_TOOL=$(CONTAINER_TOOL)
+	$(MAKE) -C ../osac-operator image-build IMG=$(KIND_OPERATOR_IMAGE) CONTAINER_TOOL=$(CONTAINER_TOOL)
+	$(MAKE) -C ../osac-metering/metering-service image-build IMG=$(KIND_METERING_IMAGE) CONTAINER_TOOL=$(CONTAINER_TOOL)
+ifeq ($(HOST_IS_MAC_ARM),true)
+	$(KIND_RUNTIME_ENV) scripts/dev-full/build-arm64-cli-image.sh $(KIND_CLUSTER_NAME) $(KIND_AAP_CLI_IMAGE) 4.19.0
+# The AAP build uses CONTAINER_TOOL. Copy the ARM64 CLI image there when the
+# Kind provider uses a different engine.
+ifneq ($(KIND_RUNTIME_PROVIDER),)
+ifneq ($(KIND_RUNTIME_PROVIDER),$(notdir $(CONTAINER_TOOL)))
+	@set -e; archive=$$(mktemp "$${TMPDIR:-/tmp}/osac-aap-cli-image-XXXXXX.tar"); \
+		trap 'rm -f "$$archive"' EXIT; \
+		$(KIND_RUNTIME_CMD) container save $(KIND_AAP_CLI_IMAGE) -o "$$archive"; \
+		$(CONTAINER_TOOL) load -i "$$archive"
+endif
+endif
+endif
+	$(MAKE) -C ../osac-aap execution-environment-build IMG=$(KIND_AAP_IMAGE) CONTAINER_TOOL=$(CONTAINER_TOOL)
+	$(CONTAINER_TOOL) build -f ../osac-ui/Containerfile -t $(KIND_UI_IMAGE) ..
+	$(MAKE) kind-load-images PLATFORM=kind PROFILE=dev-full NS=$(NS) KIND_CLUSTER_NAME=$(KIND_CLUSTER_NAME) CONTAINER_TOOL=$(CONTAINER_TOOL)
 ##@ Entity: Infra
 
 .PHONY: install-infra
-install-infra: helm-infra-deps ## Install infrastructure (PLATFORM= PROFILE= NS= required)
+install-infra: validate-inputs helm-infra-deps ## Install infrastructure (PLATFORM= PROFILE= NS= required)
 ifeq ($(PLATFORM),kind)
 ifeq ($(HOST_IS_MAC_ARM),true)
 	@$(KIND_RUNTIME_CMD) check
-	@$(KIND_RUNTIME_CMD) create-cluster $(KIND_CLUSTER_NAME) $(KIND_CONFIG) $(KIND_KUBECONFIG)
+	@$(KIND_RUNTIME_CMD) create-cluster "$(KIND_CLUSTER_NAME)" "$(KIND_CONFIG)" "$$KIND_KUBECONFIG"
 else ifeq ($(PROFILE),dev-full)
 	@$(KIND_RUNTIME_CMD) check
-	@$(KIND_RUNTIME_CMD) create-cluster $(KIND_CLUSTER_NAME) $(KIND_CONFIG) $(KIND_KUBECONFIG)
+	@$(KIND_RUNTIME_CMD) create-cluster "$(KIND_CLUSTER_NAME)" "$(KIND_CONFIG)" "$$KIND_KUBECONFIG"
 else
-	@if kind get nodes --name $(KIND_CLUSTER_NAME) | grep -q .; then \
+	@command -v python3 >/dev/null || { \
+		echo 'ERROR: python3 is required to install Kind infrastructure. Add Python 3 to PATH and retry.' >&2; exit 1; }
+	@source scripts/lib.sh; \
+	if kind get nodes --name "$(KIND_CLUSTER_NAME)" | grep -q .; then \
 		echo "Kind cluster '$(KIND_CLUSTER_NAME)' already exists"; \
 	else \
 		echo "Creating Kind cluster '$(KIND_CLUSTER_NAME)'..."; \
-		kind create cluster --name $(KIND_CLUSTER_NAME) --config $(KIND_CONFIG) --wait 60s; \
+		create_kind_cluster kind "$(KIND_CLUSTER_NAME)" "$(KIND_CONFIG)"; \
 	fi; \
 	if [[ "$${KIND_EXPERIMENTAL_PROVIDER:-}" == podman ]]; then \
-		source scripts/lib.sh; \
 		ensure_podman_pid_limits "$(KIND_CLUSTER_NAME)" kind podman; \
 	fi; \
-	kind export kubeconfig --name $(KIND_CLUSTER_NAME) --kubeconfig $(KIND_KUBECONFIG)
+	kind export kubeconfig --name "$(KIND_CLUSTER_NAME)" $(KIND_INSTALL_TARGET); \
+	printf 'Use: kubectl cluster-info --context %q --kubeconfig %q\n' "kind-$(KIND_CLUSTER_NAME)" "$$KIND_KUBECONFIG"
 endif
 ifeq ($(HOST_IS_MAC_ARM),true)
 	@$(KIND_RUNTIME_ENV) $(KIND_ARM64_CLI_IMAGE_SCRIPT) $(KIND_CLUSTER_NAME) $(KIND_ARM64_CLI_IMAGE)
 endif
 	helm upgrade --install cert-manager oci://quay.io/jetstack/charts/cert-manager \
 		--version v1.20.0 --namespace cert-manager --create-namespace \
-		--set crds.enabled=true --wait --timeout 5m
-	helm upgrade --install trust-manager oci://quay.io/jetstack/charts/trust-manager \
-		--version v0.22.0 --namespace cert-manager \
-		--set defaultPackage.enabled=false --wait --timeout 5m
+		--set crds.enabled=true $(INSTALL_HELM_TARGET) --wait --timeout 5m
+# Keep Helm's pull output private because registry errors can contain signed URLs.
+	@version=v0.22.0; \
+	chart_dir=$$(mktemp -d "$${TMPDIR:-/tmp}/osac-trust-manager.XXXXXX"); \
+	trap 'rm -rf "$$chart_dir"' EXIT; \
+	for attempt in 1 2 3; do \
+		rm -f "$$chart_dir"/trust-manager-*.tgz; \
+		SECONDS=0; \
+		if python3 -c 'import subprocess, sys; sys.exit(subprocess.run(sys.argv[1:], timeout=60).returncode)' \
+			helm pull oci://quay.io/jetstack/charts/trust-manager --version "$$version" \
+			--destination "$$chart_dir" >"$$chart_dir/pull.log" 2>&1; then \
+			archives=("$$chart_dir"/trust-manager-*.tgz); \
+			if [[ $${#archives[@]} == 1 && -s "$${archives[0]}" ]]; then break; fi; \
+			status=1; reason='expected a single chart archive'; \
+		else \
+			status=$$?; reason="Helm pull exited with status $$status"; \
+			if grep -q 'subprocess.TimeoutExpired:' "$$chart_dir/pull.log"; then reason='60s deadline exceeded'; \
+			elif grep -q 'tls:' "$$chart_dir/pull.log"; then reason='TLS error'; fi; \
+		fi; \
+		printf 'trust-manager %s pull from quay.io failed (attempt %s/3, %ss): %s\n' \
+			"$$version" "$$attempt" "$$SECONDS" "$$reason" >&2; \
+		if [[ $$attempt == 3 ]]; then \
+			printf 'ERROR: could not retrieve the trust-manager %s chart after 3 attempts\n' "$$version" >&2; \
+			exit "$$status"; \
+		fi; \
+		sleep 2; \
+	done; \
+	helm upgrade --install trust-manager "$${archives[0]}" --namespace cert-manager \
+		--set defaultPackage.enabled=false $(INSTALL_HELM_TARGET) --wait --timeout 5m
 	helm upgrade --install envoy-gateway oci://docker.io/envoyproxy/gateway-helm \
 		--version v1.6.5 --namespace envoy-gateway --create-namespace \
-		--wait --timeout 5m
+		$(INSTALL_HELM_TARGET) --wait --timeout 5m
 	helm upgrade --install strimzi-cluster-operator oci://quay.io/strimzi-helm/strimzi-kafka-operator \
 		--version 1.1.0 --namespace osac-kafka --create-namespace \
-		--wait --timeout 5m
+		$(INSTALL_HELM_TARGET) --wait --timeout 5m
 	helm upgrade --install osac-infra $(INFRA_CHART) \
 		--namespace osac-infra --create-namespace \
-		-f $(INFRA_VALUES) $(INFRA_VALUES_EXTRA) \
+		-f $(INFRA_VALUES) $${INFRA_VALUES_EXTRA} \
 		--set osacNamespace=$(NS) \
-		$(INFRA_HELM_ARGS) \
+		$(INFRA_HELM_ARGS) --set fakeCrds.enabled=$(KIND_FAKE_CRDS) \
+		$(MCP_SCOPE_UPGRADE_HELM_ARGS) \
 		$(OIDC_IDP_CA_HELM_ARGS) \
-		--wait-for-jobs --timeout 30m \
-	|| { echo "=== osac-infra hook jobs ==="; kubectl get jobs,pods,cm -n osac-infra || true; kubectl logs -n osac-infra -l job-name=osac-infra-apply-ca-bundle --tail=200 || true; kubectl get deploy,endpoints,certificate -n cert-manager || true; exit 1; }
-	@bash -c 'source scripts/lib.sh && wait_for_infra_ready kubectl'
+		$(INSTALL_HELM_TARGET) --wait-for-jobs --timeout 30m \
+	|| { echo "=== osac-infra hook jobs ==="; \
+		kubectl $(KIND_KUBECTL_TARGET) get jobs,pods,cm -n osac-infra || true; \
+		kubectl $(KIND_KUBECTL_TARGET) logs -n osac-infra -l job-name=osac-infra-apply-ca-bundle --tail=200 || true; \
+		kubectl $(KIND_KUBECTL_TARGET) get deploy,endpoints,certificate -n cert-manager || true; exit 1; }
+	@source scripts/lib.sh; \
+	kind_kubectl() { kubectl $(KIND_KUBECTL_TARGET) "$$@"; }; \
+	wait_for_infra_ready kind_kubectl
+ifeq ($(KIND_FAKE_CRDS),true)
 	@for f in ../osac-operator/config/crd/fakes/*.yaml; do \
 		case "$$(basename "$$f")" in \
 			*osac.openshift.io*|kustomization.*) continue ;; \
 		esac; \
-		kubectl apply --server-side --force-conflicts -f "$$f"; \
+		kubectl $(KIND_KUBECTL_TARGET) apply --server-side --force-conflicts -f "$$f"; \
 	done
+endif
 else
-	$(eval OCP_VERSION := $(shell oc get clusterversion version -o jsonpath='{.status.desired.version}' | cut -d. -f1,2))
+	$(eval OCP_VERSION := $(shell oc get clusterversion version -o jsonpath='{.status.desired.version}' $(OC_QUERY_STDERR) | cut -d. -f1,2 | grep -Eo '^[0-9]+\.[0-9]+' | head -1))
 	@bash -c 'source scripts/lib.sh && \
 		for ns in ansible-aap cert-manager-operator cert-manager openshift-storage metallb-system multicluster-engine openshift-cnv osac-kafka; do \
 			wait_for_namespace_cleanup "$$ns"; \
 		done'
 	helm upgrade --install osac-deps $(DEPS_CHART) \
 		--namespace osac-deps --create-namespace \
-		--values $(INFRA_VALUES) $(INFRA_VALUES_EXTRA) \
+		--values $(INFRA_VALUES) $${INFRA_VALUES_EXTRA} \
 		--set lvms.channel=stable-$(OCP_VERSION) \
 		$(INFRA_HELM_ARGS) \
 		--timeout 30m --wait
 	@bash -c 'source scripts/lib.sh && wait_for_namespace_cleanup keycloak'
-	$(eval DOMAIN := $(shell oc get ingresses.config/cluster -o jsonpath='{.spec.domain}'))
+	$(eval DOMAIN := $(shell oc get ingresses.config/cluster -o jsonpath='{.spec.domain}' $(OC_QUERY_STDERR) | grep -Eo '^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)*' | head -1))
 	@[ -n "$(DOMAIN)" ] || { echo "ERROR: could not determine cluster domain" >&2; exit 1; }
 	# Render the full chart because the EVPN Job is optional and --show-only fails
 	# when EVPN is disabled. Match Helm's wait to its deadline plus a margin.
 	@evpn_job_deadline="$$(helm template osac-infra $(INFRA_CHART) \
 		--namespace osac-infra \
-		--values $(INFRA_VALUES) $(INFRA_VALUES_EXTRA) \
+		--values $(INFRA_VALUES) $${INFRA_VALUES_EXTRA} \
 		--set osacNamespace=$(NS) \
 		--set lvms.channel=stable-$(OCP_VERSION) \
 		--set keycloak.hostname=https://keycloak-keycloak.$(DOMAIN) \
 		--set keycloak.route.hostname=https://keycloak-keycloak.$(DOMAIN) \
 		--set "bundledVault.keycloakIssuerUrl=https://keycloak-keycloak.$(DOMAIN)/realms/osac" \
+		$(OIDC_IDP_CA_HELM_ARGS) \
+		$(INFRA_HELM_ARGS) \
 		2>/dev/null \
 		| awk \
 			-e '/^kind: Job$$/ { job=1 }' \
@@ -458,7 +695,7 @@ else
 	fi; \
 	helm upgrade --install osac-infra $(INFRA_CHART) \
 		--namespace osac-infra --create-namespace \
-		--values $(INFRA_VALUES) $(INFRA_VALUES_EXTRA) \
+		--values $(INFRA_VALUES) $${INFRA_VALUES_EXTRA} \
 		--set osacNamespace=$(NS) \
 		--set lvms.channel=stable-$(OCP_VERSION) \
 		--set keycloak.hostname=https://keycloak-keycloak.$(DOMAIN) \
@@ -466,6 +703,7 @@ else
 		--set keycloak.uiUrl=https://$(UI_HOSTNAME) \
 		--set "bundledVault.keycloakIssuerUrl=https://keycloak-keycloak.$(DOMAIN)/realms/osac" \
 		$(OIDC_IDP_CA_HELM_ARGS) \
+		$(INFRA_HELM_ARGS) \
 		--timeout "$${helm_timeout_seconds}s" --wait-for-jobs \
 	|| { \
 		echo "=== osac-infra release status ==="; \
@@ -485,7 +723,7 @@ else
 endif
 
 .PHONY: uninstall-infra
-uninstall-infra: ## Uninstall infrastructure (PLATFORM= PROFILE= NS= required)
+uninstall-infra: validate-ns ## Uninstall infrastructure (PLATFORM= PROFILE= NS= required)
 ifeq ($(PLATFORM),kind)
 ifeq ($(HOST_IS_MAC_ARM),true)
 	@$(KIND_RUNTIME_CMD) delete-cluster $(KIND_CLUSTER_NAME)
@@ -507,6 +745,13 @@ endif
 ##@ Entity: Osac
 
 AAP_LICENSE_FILE ?= values/$(PROFILE)/license.zip
+# A caller-supplied path is frozen verbatim (the default stays a Make
+# expression, so it is guarded by origin) and reaches the shell as
+# environment data rather than as recipe text.
+ifneq ($(filter command line environment,$(origin AAP_LICENSE_FILE)),)
+override AAP_LICENSE_FILE := $(value AAP_LICENSE_FILE)
+endif
+export AAP_LICENSE_FILE
 
 .PHONY: validate-osac-chart-oci-ref
 validate-osac-chart-oci-ref: ## Validate OSAC_CHART_OCI_REF/OSAC_CHART_OCI_VERSION and the Helm version they require
@@ -515,83 +760,286 @@ ifdef OSAC_CHART_OCI_REF
 	# artifact; Helm rejects --version there too (it's always parsed as a
 	# semver constraint, and a digest string is never one), so
 	# OSAC_CHART_OCI_VERSION must stay unset in that case instead of being
-	# required.
-	@case "$(OSAC_CHART_OCI_REF)" in \
+	# required. Both values arrive through the exported environment and are
+	# quoted, so they are matched as data rather than recipe text.
+	@case "$${OSAC_CHART_OCI_REF}" in \
 		*@sha256:*) \
-			[ -z "$(OSAC_CHART_OCI_VERSION)" ] || { echo "ERROR: OSAC_CHART_OCI_VERSION must not be set when OSAC_CHART_OCI_REF already pins a @sha256: digest" >&2; exit 1; }; \
+			[ -z "$${OSAC_CHART_OCI_VERSION}" ] || { echo "ERROR: OSAC_CHART_OCI_VERSION must not be set when OSAC_CHART_OCI_REF already pins a @sha256: digest" >&2; exit 1; }; \
 			case "$(HELM_MAJOR)" in \
 				4) ;; \
 				3) [ -n "$(HELM_MINOR)" ] && [ "$(HELM_MINOR)" -ge 17 ] || { echo "ERROR: installing an OCI chart pinned by @sha256: digest requires Helm 3.17 or later (detected $$(helm version --short 2>/dev/null)); see docs/guides/installation/helm-deployment-guide.md" >&2; exit 1; } ;; \
 				*) echo "ERROR: could not detect a supported Helm version; installing an OCI chart pinned by @sha256: digest requires Helm 3.17 or later" >&2; exit 1 ;; \
 			esac ;; \
-		*) [ -n "$(OSAC_CHART_OCI_VERSION)" ] || { echo "ERROR: OSAC_CHART_OCI_VERSION is required when OSAC_CHART_OCI_REF is set without an @sha256: digest" >&2; exit 1; } ;; \
+		*) [ -n "$${OSAC_CHART_OCI_VERSION}" ] || { echo "ERROR: OSAC_CHART_OCI_VERSION is required when OSAC_CHART_OCI_REF is set without an @sha256: digest" >&2; exit 1; } ;; \
 	esac
 else
-	@[ -z "$(OSAC_CHART_OCI_VERSION)" ] || { echo "ERROR: OSAC_CHART_OCI_VERSION is set without OSAC_CHART_OCI_REF -- this would silently install the local checkout's chart, ignoring the version" >&2; exit 1; }
+	@[ -z "$${OSAC_CHART_OCI_VERSION}" ] || { echo "ERROR: OSAC_CHART_OCI_VERSION is set without OSAC_CHART_OCI_REF -- this would silently install the local checkout's chart, ignoring the version" >&2; exit 1; }
+endif
+
+# The BMF subchart requires netbox.tokenValue when the named token Secret is
+# absent; profiles like bmaas-netbox-ci rely on the infra chart's
+# netbox-token-seed hook to create that Secret during a real install. Offline
+# rendering cannot see cluster Secrets (helm template's lookup returns nil),
+# so the gate's osac-chart renders go through render_osac_chart_offline
+# (scripts/lib.sh): only the specific "tokenValue is required" lookup failure
+# is retried with this render-only placeholder, which is never passed to an
+# installation -- and only when netbox_seed_check (run in the same recipe
+# line, right before the render) saw this install's infra values deploy the
+# seed hook, or when the gate's read-only cluster lookup
+# (netbox_existing_secret_matches in scripts/lib.sh) confirmed the token
+# Secret the chart reads already exists with its key; without either, a
+# missing token is a real input error. A token supplied by the caller
+# through any channel
+# (--set, --set-string, or a values file) renders without the placeholder,
+# so the gate validates the caller's actual value. The placeholder is
+# generated at runtime so no token-shaped literal sits in the tree; every
+# invocation uses a fresh value, which also keeps the render-only token
+# distinct from anything a caller could supply.
+NETBOX_OFFLINE_PLACEHOLDER := offline-validation-placeholder-$(shell date +%s)
+
+# The infra seed hook that creates the NetBox token Secret runs only when
+# this make invocation installs the infra chart (install, install-infra, or
+# install-multicluster, which runs install-infra). A standalone install-osac
+# must not trust it: netbox_seed_check then reports not seeded and the gate falls
+# back to its read-only Secret lookup, so a missing token fails before the
+# namespace and license Secret are written instead of passing the gate and
+# failing later at helm upgrade. The gate recipes export it into their own
+# shell before sourcing lib.sh; a recipe line runs in a fresh shell, so the
+# value cannot reach lib.sh any other way.
+NETBOX_SEED_WILL_RUN := $(if $(filter install install-infra install-multicluster,$(MAKECMDGOALS)),1,0)
+
+.PHONY: validate-inputs
+# An OCI-ref install renders the pulled chart, so the local osac chart's
+# dependencies are not built for it (mirrors the install-osac guard below).
+ifneq ($(OSAC_CHART_OCI_REF),)
+validate-inputs: helm-infra-deps validate-osac-chart-oci-ref
+else
+validate-inputs: helm-osac-deps helm-infra-deps validate-osac-chart-oci-ref ## Render every applicable chart offline, rejecting invalid inputs before any cluster change
+endif
+# dev-full is the only profile whose gate renders the devstack chart. Its
+# dependencies are a prerequisite, not a recipe step, so make shares (and
+# deduplicates) the build with install-devstack's own even under make -j.
+ifeq ($(PLATFORM),kind)
+ifeq ($(PROFILE),dev-full)
+validate-inputs: helm-devstack-deps
+endif
+endif
+# The namespace is interpolated into later recipe command text, so every
+# target that interpolates it checks it through validate-ns; the gate runs
+# dependency preparation before that check, but before provisioning recipes.
+# Like the remote-cluster identifiers below, the value reaches the
+# validator through the exported environment, never through Make
+# expansion into the quoted bash -c string.
+.PHONY: validate-ns
+validate-ns:
+	@bash -c 'source scripts/lib.sh && validate_namespace "$${NS:?NS is required}"' \
+	|| { echo "ERROR: invalid NS; no cluster changes were made. NS must be a lowercase DNS label (a-z, 0-9, '-', at most 63 characters)." >&2; exit 1; }
+# The remote-cluster Secret identifiers are interpolated into recipe text
+# through REMOTE_CLUSTER_HELM_ARGS, which the gate, install-dry-run and
+# install-osac expand, so validate them before any recipe that expands that
+# line; a literal value such as k$(touch ...) would run as command
+# substitution once it reaches the shell. The values reach this validator
+# through the exported environment, never through Make expansion into the
+# quoted bash -c string, so a value cannot break out of the quoting.
+.PHONY: validate-remote-cluster-identifiers
+validate-remote-cluster-identifiers:
+ifneq ($(strip $(REMOTE_KUBECONFIG)),)
+	@bash -c 'source scripts/lib.sh && \
+		validate_remote_kubeconfig_secret "$${REMOTE_KUBECONFIG_SECRET_NAME}" "$${REMOTE_KUBECONFIG_SECRET_KEY}"' \
+	|| { echo "ERROR: invalid remote-cluster inputs; no cluster changes were made. Fix REMOTE_KUBECONFIG_SECRET_NAME/KEY and retry." >&2; exit 1; }
+endif
+validate-inputs: validate-ns validate-remote-cluster-identifiers
+# Helm reads "--set-file name=-" from stdin, and any single-read path (a
+# process substitution, FIFO, or piped /dev/stdin) is drained the same way,
+# but the gate and install-infra render the same argument more than once: the
+# first render consumes the stream and later ones would see an empty caPem.
+# Reject those spellings before any render or cluster change; a regular file
+# and a URL are left to the render's own readability check. The value reaches
+# the validator through the exported environment, never through Make
+# expansion into the quoted bash -c string.
+	@bash -c 'source scripts/lib.sh && validate_oidc_idp_ca_file "$${OIDC_IDP_CA_FILE:-}"' \
+	|| { echo "ERROR: invalid OIDC IdP CA input; no cluster changes were made." >&2; exit 1; }
+# Remote-cluster inputs are static: the gate also rejects an unreadable
+# REMOTE_KUBECONFIG before any cluster mutation, and the
+# validate-remote-cluster-identifiers prerequisite above checks the Secret
+# name/key before the REMOTE_CLUSTER_HELM_ARGS render expands them.
+# install-osac re-checks both, but only after install-infra and namespace
+# creation have already changed the cluster.
+ifneq ($(strip $(REMOTE_KUBECONFIG)),)
+	@[ -r "$${REMOTE_KUBECONFIG}" ] || { echo "ERROR: REMOTE_KUBECONFIG is not readable; no cluster changes were made. Fix the path or its permissions and retry." >&2; exit 1; }
+endif
+ifeq ($(PLATFORM),kind)
+	@source scripts/lib.sh && render_chart_offline osac-infra $(INFRA_CHART) \
+		--namespace osac-infra \
+		-f $(INFRA_VALUES) $${INFRA_VALUES_EXTRA} \
+		--set osacNamespace=$(NS) \
+		$(INFRA_HELM_ARGS) --set fakeCrds.enabled=$(KIND_FAKE_CRDS) \
+		$(MCP_SCOPE_UPGRADE_HELM_ARGS) \
+		$(OIDC_IDP_CA_HELM_ARGS) \
+	|| { echo "ERROR: invalid installer inputs for osac-infra; no cluster changes were made. Fix the values reported above and retry." >&2; exit 1; }
+	@export NETBOX_SEED_WILL_RUN=$(NETBOX_SEED_WILL_RUN); source scripts/lib.sh && split_argv EXTRA_HELM_ARGS "$${EXTRA_HELM_ARGS}" && \
+	netbox_seed_check osac-infra $(INFRA_CHART) \
+		--namespace osac-infra \
+		-f $(INFRA_VALUES) $${INFRA_VALUES_EXTRA} \
+		--set osacNamespace=$(NS) \
+		$(INFRA_HELM_ARGS) --set fakeCrds.enabled=$(KIND_FAKE_CRDS) $(OIDC_IDP_CA_HELM_ARGS) && \
+	render_osac_chart_offline "$(NETBOX_OFFLINE_PLACEHOLDER)" \
+		osac "$${OSAC_CHART_OCI_REF:-$(OSAC_CHART)}" $${OSAC_CHART_OCI_VERSION:+--version "$${OSAC_CHART_OCI_VERSION}"} \
+		-f $(INSTANCE_VALUES) $${INSTANCE_VALUES_EXTRA} \
+		--namespace $(NS) \
+		--set-string global.osacDeploymentId=$(NS)/osac \
+		$(INSTANCE_HELM_ARGS) \
+		$${ARGV[@]+"$${ARGV[@]}"} \
+		$(REMOTE_CLUSTER_HELM_ARGS) \
+	|| { echo "ERROR: invalid installer inputs for the osac chart; no cluster changes were made. Fix the values reported above and retry." >&2; exit 1; }
+ifeq ($(PROFILE),dev-full)
+	@source scripts/lib.sh && render_chart_offline osac-devstack $(CHARTS)/osac-devstack \
+		--namespace $(NS) \
+		-f $(INSTANCE_VALUES) $${INSTANCE_VALUES_EXTRA} \
+		--set osacNamespace=$(NS) \
+		--set kindClusterName=$(KIND_CLUSTER_NAME) \
+		--set ui.enabled=true \
+		$(DEVSTACK_HELM_ARGS) \
+	|| { echo "ERROR: invalid installer inputs for osac-devstack; no cluster changes were made. Fix the values reported above and retry." >&2; exit 1; }
+endif
+else
+	$(eval OCP_VERSION := $(shell oc get clusterversion version -o jsonpath='{.status.desired.version}' $(OC_QUERY_STDERR) | cut -d. -f1,2 | grep -Eo '^[0-9]+\.[0-9]+' | head -1))
+	$(eval DOMAIN := $(shell oc get ingresses.config/cluster -o jsonpath='{.spec.domain}' $(OC_QUERY_STDERR) | grep -Eo '^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)*' | head -1))
+	@[ -n "$(OCP_VERSION)" ] || { echo "ERROR: could not determine the OpenShift version for input validation. Is oc logged in?" >&2; exit 1; }
+	@[ -n "$(DOMAIN)" ] || { echo "ERROR: could not determine cluster domain for input validation. Is oc logged in?" >&2; exit 1; }
+	@source scripts/lib.sh && render_chart_offline osac-deps $(DEPS_CHART) \
+		--namespace osac-deps \
+		--values $(INFRA_VALUES) $${INFRA_VALUES_EXTRA} \
+		--set lvms.channel=stable-$(OCP_VERSION) \
+		$(INFRA_HELM_ARGS) \
+	|| { echo "ERROR: invalid installer inputs for osac-deps; no cluster changes were made. Fix the values reported above and retry." >&2; exit 1; }
+# Helm applies repeated --set-file values in argument order, so the last one
+# wins. install-infra's OpenShift upgrade passes OIDC_IDP_CA_HELM_ARGS first
+# and INFRA_HELM_ARGS last; these gate renders keep that order so validation
+# checks the CA bundle the upgrade installs.
+	@source scripts/lib.sh && render_chart_offline osac-infra $(INFRA_CHART) \
+		--namespace osac-infra \
+		--values $(INFRA_VALUES) $${INFRA_VALUES_EXTRA} \
+		--set osacNamespace=$(NS) \
+		--set lvms.channel=stable-$(OCP_VERSION) \
+		--set keycloak.hostname=https://keycloak-keycloak.$(DOMAIN) \
+		--set keycloak.route.hostname=keycloak-keycloak.$(DOMAIN) \
+		--set keycloak.uiUrl=https://$(UI_HOSTNAME) \
+		--set "bundledVault.keycloakIssuerUrl=https://keycloak-keycloak.$(DOMAIN)/realms/osac" \
+		$(OIDC_IDP_CA_HELM_ARGS) \
+		$(INFRA_HELM_ARGS) \
+	|| { echo "ERROR: invalid installer inputs for osac-infra; no cluster changes were made. Fix the values reported above and retry." >&2; exit 1; }
+	@export NETBOX_SEED_WILL_RUN=$(NETBOX_SEED_WILL_RUN); source scripts/lib.sh && split_argv EXTRA_HELM_ARGS "$${EXTRA_HELM_ARGS}" && \
+	netbox_seed_check osac-infra $(INFRA_CHART) \
+		--namespace osac-infra \
+		--values $(INFRA_VALUES) $${INFRA_VALUES_EXTRA} \
+		--set osacNamespace=$(NS) \
+		--set lvms.channel=stable-$(OCP_VERSION) \
+		--set keycloak.hostname=https://keycloak-keycloak.$(DOMAIN) \
+		--set keycloak.route.hostname=keycloak-keycloak.$(DOMAIN) \
+		--set keycloak.uiUrl=https://$(UI_HOSTNAME) \
+		--set "bundledVault.keycloakIssuerUrl=https://keycloak-keycloak.$(DOMAIN)/realms/osac" \
+		$(OIDC_IDP_CA_HELM_ARGS) $(INFRA_HELM_ARGS) && \
+	render_osac_chart_offline "$(NETBOX_OFFLINE_PLACEHOLDER)" \
+		osac "$${OSAC_CHART_OCI_REF:-$(OSAC_CHART)}" $${OSAC_CHART_OCI_VERSION:+--version "$${OSAC_CHART_OCI_VERSION}"} \
+		-f $(INSTANCE_VALUES) $${INSTANCE_VALUES_EXTRA} \
+		--namespace $(NS) \
+		--set-string global.osacDeploymentId=$(NS)/osac \
+		--set service.externalHostname=fulfillment-api-$(NS).$(DOMAIN) \
+		--set service.internalHostname=fulfillment-internal-api-$(NS).$(DOMAIN) \
+		--set global.clusterDomain=$(DOMAIN) \
+		--set ui.auth.oidcIssuerURL=https://keycloak-keycloak.$(DOMAIN)/realms/osac \
+		--set ui.externalHostname=$(UI_HOSTNAME) \
+		$(INSTANCE_HELM_ARGS) \
+		$${ARGV[@]+"$${ARGV[@]}"} \
+		$(REMOTE_CLUSTER_HELM_ARGS) \
+	|| { echo "ERROR: invalid installer inputs for the osac chart; no cluster changes were made. Fix the values reported above and retry." >&2; exit 1; }
+endif
+	@echo "Installer input validation passed."
+
+.PHONY: validate-osac-inputs
+# The AAP license and the remote API address are static inputs, but they
+# belong to the OSAC install only: `make install` runs install-infra
+# first, whose namespace creation and readiness waits must not happen
+# before a missing license or a non-https remote address is rejected.
+# They are checked here, after the shared gate and before any cluster
+# change, so install-infra alone still requires no license. The license is
+# checked for readability as well as existence: an unreadable file would
+# otherwise pass here and fail only while reading it for the Secret, after
+# the namespace exists. install-osac re-checks REMOTE_KUBECONFIG because
+# the file's permissions can change between validation and install.
+validate-osac-inputs: validate-inputs
+ifneq ($(PLATFORM),kind)
+	@[ -n "$${AAP_LICENSE_FILE}" ] || { echo "ERROR: AAP_LICENSE_FILE is required for PLATFORM=openshift" >&2; exit 1; }
+	@[ -f "$${AAP_LICENSE_FILE}" ] || { echo "ERROR: AAP_LICENSE_FILE not found; check the path you supplied" >&2; exit 1; }
+	@[ -r "$${AAP_LICENSE_FILE}" ] || { echo "ERROR: AAP_LICENSE_FILE is not readable; check the permissions on the path you supplied" >&2; exit 1; }
+	@if [ -n "$${REMOTE_API_ADDRESS}" ]; then case "$${REMOTE_API_ADDRESS}" in https://*) ;; *) echo "ERROR: REMOTE_API_ADDRESS must use https://" >&2; exit 1 ;; esac; fi
 endif
 
 .PHONY: install-osac
-install-osac: validate-osac-chart-oci-ref ## Install OSAC instance (PLATFORM= PROFILE= NS= required)
+install-osac: validate-osac-inputs validate-osac-chart-oci-ref ## Install OSAC instance (PLATFORM= PROFILE= NS= required)
+# The gate builds the same dependencies as a prerequisite, and a recursive
+# install that skips the gate (VALIDATED_SKIP_GATE) still needs them.
 ifndef OSAC_CHART_OCI_REF
-	rm -rf $(OSAC_CHART)/charts
-	helm --repository-config $(LOCAL_HELM_REPOSITORY_CONFIG) dependency build $(OSAC_CHART)
+install-osac: helm-osac-deps
 endif
 ifneq ($(PLATFORM),kind)
-	@[ -n "$(AAP_LICENSE_FILE)" ] || { echo "ERROR: AAP_LICENSE_FILE is required for PLATFORM=openshift" >&2; exit 1; }
-	@[ -f "$(AAP_LICENSE_FILE)" ] || { echo "ERROR: AAP_LICENSE_FILE not found at $(AAP_LICENSE_FILE)" >&2; exit 1; }
 	oc create namespace $(NS) --dry-run=client -o yaml | oc apply -f -
-	if [ -n "$(REMOTE_KUBECONFIG)" ]; then \
-		test -r "$(REMOTE_KUBECONFIG)" || { echo "ERROR: REMOTE_KUBECONFIG is not readable: $(REMOTE_KUBECONFIG)" >&2; exit 1; }; \
-		if [ -n "$(REMOTE_API_ADDRESS)" ]; then case "$(REMOTE_API_ADDRESS)" in https://*) ;; *) echo "ERROR: REMOTE_API_ADDRESS must use https://" >&2; exit 1 ;; esac; fi; \
-		HUB_KUBECONFIG="$(KUBECONFIG)" \
-		REMOTE_KUBECONFIG="$(REMOTE_KUBECONFIG)" \
-		REMOTE_API_ADDRESS="$(REMOTE_API_ADDRESS)" \
+	if [ -n "$${REMOTE_KUBECONFIG}" ]; then \
+		test -r "$${REMOTE_KUBECONFIG}" || { echo "ERROR: REMOTE_KUBECONFIG is not readable; check the path you supplied" >&2; exit 1; }; \
+		HUB_KUBECONFIG="$${KUBECONFIG}" \
+		REMOTE_KUBECONFIG="$${REMOTE_KUBECONFIG}" \
+		REMOTE_API_ADDRESS="$${REMOTE_API_ADDRESS}" \
 		INSTALLER_NAMESPACE="$(NS)" \
 		bash scripts/stage-remote-cluster-secret.sh; \
 	fi
 	oc create secret generic config-as-code-manifest-ig \
-		--from-file=license.zip="$(AAP_LICENSE_FILE)" \
+		--from-file=license.zip="$${AAP_LICENSE_FILE}" \
 		-n $(NS) --dry-run=client -o yaml | oc apply --server-side -f -
 	oc label secret config-as-code-manifest-ig \
 		osac.openshift.io/project=osac-aap \
 		-n $(NS) --overwrite
 	@bash -c 'source scripts/lib.sh && check_postgres_prerequisites "$(NS)" "$(INFRA_VALUES)"'
-	$(eval DOMAIN := $(shell oc get ingresses.config/cluster -o jsonpath='{.spec.domain}'))
+	$(eval DOMAIN := $(shell oc get ingresses.config/cluster -o jsonpath='{.spec.domain}' $(OC_QUERY_STDERR) | grep -Eo '^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)*' | head -1))
 	@[ -n "$(DOMAIN)" ] || { echo "ERROR: Could not determine cluster domain. Is oc logged in?" >&2; exit 1; }
 endif
-	@remote_cluster_helm_args=(); \
+	@source scripts/lib.sh; \
 	if [[ -n "$${REMOTE_KUBECONFIG:-}" ]]; then \
-		source scripts/lib.sh; \
 		validate_remote_kubeconfig_secret "$${REMOTE_KUBECONFIG_SECRET_NAME}" "$${REMOTE_KUBECONFIG_SECRET_KEY}"; \
-		remote_cluster_helm_args=( \
-			--set-string "operator.remoteClusterKubeconfig=/var/run/secrets/remote/$${REMOTE_KUBECONFIG_SECRET_KEY}" \
-			--set-string "operator.remoteClusterKubeconfigSecretName=$${REMOTE_KUBECONFIG_SECRET_NAME}" \
-			--set-string "operator.remoteClusterKubeconfigSecretKey=$${REMOTE_KUBECONFIG_SECRET_KEY}" \
-			--set-string "aap.configAsCode.remoteClusterKubeconfigSecretName=$${REMOTE_KUBECONFIG_SECRET_NAME}" \
-			--set-string "aap.configAsCode.remoteClusterKubeconfigSecretKey=$${REMOTE_KUBECONFIG_SECRET_KEY}" \
-		); \
 	fi; \
-	helm upgrade --install osac $(if $(OSAC_CHART_OCI_REF),$(OSAC_CHART_OCI_REF)$(if $(OSAC_CHART_OCI_VERSION), --version $(OSAC_CHART_OCI_VERSION)),$(OSAC_CHART)) \
-		-f $(INSTANCE_VALUES) $(INSTANCE_VALUES_EXTRA) \
+	split_argv EXTRA_HELM_ARGS "$${EXTRA_HELM_ARGS}"; \
+	helm upgrade --install osac "$${OSAC_CHART_OCI_REF:-$(OSAC_CHART)}" $${OSAC_CHART_OCI_VERSION:+--version "$${OSAC_CHART_OCI_VERSION}"} \
+		-f $(INSTANCE_VALUES) $${INSTANCE_VALUES_EXTRA} \
 		--namespace $(NS) --create-namespace \
 		--set-string global.osacDeploymentId=$(NS)/osac \
 		$(if $(DOMAIN),--set service.externalHostname=fulfillment-api-$(NS).$(DOMAIN) --set service.internalHostname=fulfillment-internal-api-$(NS).$(DOMAIN) --set global.clusterDomain=$(DOMAIN) --set ui.auth.oidcIssuerURL=https://keycloak-keycloak.$(DOMAIN)/realms/osac --set ui.externalHostname=$(UI_HOSTNAME)) \
 		$(INSTANCE_HELM_ARGS) \
-		$(EXTRA_HELM_ARGS) $(OSAC_HELM_FORCE_CONFLICTS) "$${remote_cluster_helm_args[@]}" \
-		--wait --timeout 40m
+		$${ARGV[@]+"$${ARGV[@]}"} $(OSAC_HELM_FORCE_CONFLICTS) $(REMOTE_CLUSTER_HELM_ARGS) \
+		$(INSTALL_HELM_TARGET) --wait --timeout 40m
 .PHONY: uninstall-osac
-uninstall-osac: ## Uninstall OSAC instance (PLATFORM= PROFILE= NS= required)
+uninstall-osac: validate-ns ## Uninstall OSAC instance (PLATFORM= PROFILE= NS= required)
 	helm uninstall osac --namespace $(NS) --ignore-not-found
 
 ##@ Entity: Dev Stack (kind PROFILE=dev-full only)
 
+.PHONY: kind-prepare-fedora-image
+kind-prepare-fedora-image: ## Build/cache the Mac dev-full Fedora disk and load it for CDI
+ifneq ($(PLATFORM)/$(PROFILE)/$(HOST_IS_MAC_ARM),kind/dev-full/true)
+	@echo "ERROR: kind-prepare-fedora-image requires Mac ARM64 PLATFORM=kind PROFILE=dev-full" >&2; exit 1
+else
+	$(KIND_RUNTIME_ENV) bash scripts/dev-full/build-fedora-image.sh $(KIND_CLUSTER_NAME) $(KIND_FEDORA_IMAGE)
+endif
+
 .PHONY: install-devstack
-install-devstack: helm-devstack-deps ## Install dev-full extras: KubeVirt/CDI/Multus + AWX + UI Gateway route + seeded catalog
+install-devstack: validate-inputs helm-devstack-deps ## Install dev-full extras: KubeVirt/CDI/Multus + AWX + UI Gateway route + seeded catalog
 ifneq ($(PLATFORM)/$(PROFILE),kind/dev-full)
 	@echo "ERROR: install-devstack requires PLATFORM=kind PROFILE=dev-full" >&2; exit 1
 endif
 	@case "$(HELM_MAJOR)" in 3|4) ;; *) echo "ERROR: install-devstack requires Helm 3 or 4; could not detect a supported Helm version" >&2; exit 1;; esac
-	$(DEVSTACK_CLUSTER_CHECK)
+	$(if $(DEVSTACK_CLUSTER_CHECK),$(DEVSTACK_CLUSTER_CHECK) $(KIND_KUBECTL_TARGET))
+ifeq ($(HOST_IS_MAC_ARM),true)
+	$(MAKE) kind-prepare-fedora-image
+endif
   # Pre-install: node-level CNI setup (requires host container runtime access)
 	$(KIND_RUNTIME_ENV) scripts/dev-full/install-virt-node-setup.sh $(KIND_CLUSTER_NAME)
 ifeq ($(HELM_MAJOR),4)
@@ -602,7 +1050,7 @@ ifeq ($(HELM_MAJOR),4)
 endif
 	# Helm install: operators + AWX + UI Gateway route + seeding
 	helm upgrade --install osac-devstack charts/osac-devstack \
-		-f $(INSTANCE_VALUES) $(INSTANCE_VALUES_EXTRA) \
+		-f $(INSTANCE_VALUES) $${INSTANCE_VALUES_EXTRA} \
 		--namespace $(NS) --create-namespace \
 		--set osacNamespace=$(NS) \
 		--set kindClusterName=$(KIND_CLUSTER_NAME) \
@@ -610,21 +1058,80 @@ endif
 		$(DEVSTACK_HELM_ARGS) \
 		--post-renderer $(DEV_FULL_HELM_POST_RENDERER) \
 		$(DEVSTACK_HELM_APPLY_ARGS) \
-		--wait --timeout 30m
+		$(INSTALL_HELM_TARGET) --wait --timeout 30m
 
 ##@ Composite
+
+# A composite goal runs the gate in its first phase, then its phase
+# sub-makes repeat the same renders and chart-dependency builds for the
+# same values. A sub-make that receives these -o flags skips that
+# duplicate work. The flags skip only the gate targets themselves: each
+# phase keeps its own chart-dependency and OCI-ref prerequisites, and the
+# parent gate already made the namespace check for the same NS.
+VALIDATED_SKIP_GATE := -o validate-inputs -o validate-osac-inputs
 
 .PHONY: install
 ifeq ($(DRY_RUN),1)
 install: install-dry-run ## Render full install manifests without cluster changes (DRY_RUN=1)
 else ifeq ($(PROFILE),dev-full)
-install: install-infra install-osac install-devstack ## Full install: infra + osac (+ dev stack for dev-full)
+ifeq ($(HOST_IS_MAC_ARM),true)
+install: validate-osac-inputs install-infra ## Full ARM64 Mac install: infra + local images + osac + dev stack
+	$(MAKE) kind-build-load-images PLATFORM=kind PROFILE=dev-full NS=$(NS) KIND_CLUSTER_NAME=$(KIND_CLUSTER_NAME) CONTAINER_TOOL=$(CONTAINER_TOOL)
+	$(MAKE) $(VALIDATED_SKIP_GATE) install-osac PLATFORM=kind PROFILE=dev-full NS=$(NS) KIND_CLUSTER_NAME=$(KIND_CLUSTER_NAME) CONTAINER_TOOL=$(CONTAINER_TOOL)
+	$(MAKE) $(VALIDATED_SKIP_GATE) install-devstack PLATFORM=kind PROFILE=dev-full NS=$(NS) KIND_CLUSTER_NAME=$(KIND_CLUSTER_NAME) CONTAINER_TOOL=$(CONTAINER_TOOL)
 else
-install: install-infra install-osac ## Full install: infra + osac (PLATFORM= PROFILE= required)
+install: validate-osac-inputs install-infra install-osac install-devstack ## Full install: infra + osac (+ dev stack for dev-full)
+endif
+else
+install: validate-osac-inputs install-infra install-osac ## Full install: infra + osac (PLATFORM= PROFILE= required)
+endif
+# Under `make -j install` prerequisites with no dependency edge run in
+# parallel, so install-infra's namespace creation and readiness waits could
+# start while validate-osac-inputs is still rejecting a missing AAP license
+# or a non-https remote address. install-osac has to follow install-infra
+# too: its chart looks up the NetBox token Secret, which the infra seed hook
+# creates before install-infra's own upgrade returns (--wait-for-jobs), so
+# in parallel the osac upgrade could render before the Secret exists and
+# fail after the namespace and license Secret were written. install-devstack
+# follows install-osac for the same reason the composite recipe runs it
+# last: its cluster check and node setup need the Kind cluster, which
+# install-infra creates, and its seeded catalog and UI route belong to the
+# installed OSAC instance. Order only the composite goal: standalone
+# `make install-infra` still needs no license, standalone
+# `make install-osac` keeps no edge to install-infra, standalone
+# `make install-devstack` keeps no edge to the other targets, and
+# DRY_RUN=1 maps install to install-dry-run, which does no cluster change.
+ifneq ($(DRY_RUN),1)
+ifneq ($(filter install,$(MAKECMDGOALS)),)
+install-infra: validate-osac-inputs
+install-osac: install-infra
+install-devstack: install-osac
+endif
+endif
+# NETBOX_SEED_WILL_RUN trusts the seed hook whenever install-infra is a goal,
+# not only when it runs before install-osac. An explicit
+# `make install-osac install-infra` (or `make -j install-infra install-osac`)
+# would otherwise run install-osac first or beside install-infra, so the gate
+# would accept the token the hook has not created yet and the osac upgrade
+# would fail after the namespace and license Secret were written. Order
+# install-osac after install-infra whenever both are goals; the composite
+# `install` goal already has this edge above, and each target alone keeps its
+# standalone behavior. DRY_RUN does not change these targets, so the edge
+# applies under it too.
+#
+# The paired goals also need install-infra to wait for validate-osac-inputs:
+# under `make -j install-osac install-infra` install-infra's own prerequisite
+# is only the shared gate, so it could create its namespaces and run its
+# readiness waits while validate-osac-inputs is still rejecting a missing AAP
+# license or a non-https remote address. The composite `install` goal has the
+# same edge above; a standalone `make install-infra` stays license-free.
+ifneq ($(and $(filter install-infra,$(MAKECMDGOALS)),$(filter install-osac,$(MAKECMDGOALS))),)
+install-infra: validate-osac-inputs
+install-osac: install-infra
 endif
 
 .PHONY: install-dry-run
-install-dry-run: helm-deps validate-osac-chart-oci-ref ## Render every release in make install without connecting to a cluster
+install-dry-run: validate-ns validate-remote-cluster-identifiers helm-deps validate-osac-chart-oci-ref ## Render every release in make install without connecting to a cluster
 ifeq ($(PLATFORM),kind)
 	helm template cert-manager oci://quay.io/jetstack/charts/cert-manager \
 		--version v1.20.0 --namespace cert-manager \
@@ -638,76 +1145,126 @@ ifeq ($(PLATFORM),kind)
 		--version 1.1.0 --namespace osac-kafka
 	helm template osac-infra $(INFRA_CHART) \
 		--namespace osac-infra \
-		-f $(INFRA_VALUES) $(INFRA_VALUES_EXTRA) \
+		-f $(INFRA_VALUES) $${INFRA_VALUES_EXTRA} \
 		--set osacNamespace=$(NS) \
+		$(INFRA_HELM_ARGS) --set fakeCrds.enabled=$(KIND_FAKE_CRDS) \
 		$(OIDC_IDP_CA_HELM_ARGS)
 else
 	helm template osac-deps $(DEPS_CHART) \
 		--namespace osac-deps \
-		--values $(INFRA_VALUES) \
-		--set lvms.channel=stable-$(DRY_RUN_OCP_VERSION)
+		--values $(INFRA_VALUES) $${INFRA_VALUES_EXTRA} \
+		--set lvms.channel=stable-$(DRY_RUN_OCP_VERSION) \
+		$(INFRA_HELM_ARGS)
 	helm template osac-infra $(INFRA_CHART) \
 		--namespace osac-infra \
-		--values $(INFRA_VALUES) \
+		--values $(INFRA_VALUES) $${INFRA_VALUES_EXTRA} \
 		--set osacNamespace=$(NS) \
 		--set lvms.channel=stable-$(DRY_RUN_OCP_VERSION) \
 		--set keycloak.hostname=https://keycloak-keycloak.$(DRY_RUN_CLUSTER_DOMAIN) \
 		--set keycloak.route.hostname=keycloak-keycloak.$(DRY_RUN_CLUSTER_DOMAIN) \
 		--set keycloak.uiUrl=https://osac-ui-$(NS).$(DRY_RUN_CLUSTER_DOMAIN) \
 		--set "bundledVault.keycloakIssuerUrl=https://keycloak-keycloak.$(DRY_RUN_CLUSTER_DOMAIN)/realms/osac" \
+		$(INFRA_HELM_ARGS) \
 		$(OIDC_IDP_CA_HELM_ARGS)
 endif
-	helm template osac $(if $(OSAC_CHART_OCI_REF),$(OSAC_CHART_OCI_REF)$(if $(OSAC_CHART_OCI_VERSION), --version $(OSAC_CHART_OCI_VERSION)),$(OSAC_CHART)) \
-		-f $(INSTANCE_VALUES) $(INSTANCE_VALUES_EXTRA) \
+	source scripts/lib.sh && split_argv EXTRA_HELM_ARGS "$${EXTRA_HELM_ARGS}" && \
+	helm template osac "$${OSAC_CHART_OCI_REF:-$(OSAC_CHART)}" $${OSAC_CHART_OCI_VERSION:+--version "$${OSAC_CHART_OCI_VERSION}"} \
+		-f $(INSTANCE_VALUES) $${INSTANCE_VALUES_EXTRA} \
 		--namespace $(NS) \
 		--set-string global.osacDeploymentId=$(NS)/osac \
 		$(if $(filter openshift,$(PLATFORM)),--set service.externalHostname=fulfillment-api-$(NS).$(DRY_RUN_CLUSTER_DOMAIN) --set service.internalHostname=fulfillment-internal-api-$(NS).$(DRY_RUN_CLUSTER_DOMAIN) --set global.clusterDomain=$(DRY_RUN_CLUSTER_DOMAIN) --set ui.auth.oidcIssuerURL=https://keycloak-keycloak.$(DRY_RUN_CLUSTER_DOMAIN)/realms/osac --set ui.externalHostname=osac-ui-$(NS).$(DRY_RUN_CLUSTER_DOMAIN)) \
-		$(EXTRA_HELM_ARGS)
+		$(INSTANCE_HELM_ARGS) \
+		$${ARGV[@]+"$${ARGV[@]}"} \
+		$(REMOTE_CLUSTER_HELM_ARGS)
 ifeq ($(PROFILE),dev-full)
 	helm dependency build charts/osac-devstack
 	helm template osac-devstack charts/osac-devstack \
 		--namespace $(NS) \
+		-f $(INSTANCE_VALUES) $${INSTANCE_VALUES_EXTRA} \
 		--set osacNamespace=$(NS) \
 		--set kindClusterName=$(KIND_CLUSTER_NAME) \
-		--set ui.enabled=true
+		--set ui.enabled=true \
+		$(DEVSTACK_HELM_ARGS)
 endif
 
+# The parse-time guard above pins PLATFORM=openshift PROFILE=vmaas-ci for
+# this goal, and the two phase sub-makes pin the same pair. The gate above
+# therefore already rendered every chart for the same values, input
+# overrides and remote-cluster arguments, so the phases pass
+# VALIDATED_SKIP_GATE and skip their own copies instead of repeating those
+# renders. The namespace check is covered by the parent gate too (both
+# phases receive the same NS it validated), and the phases' other
+# prerequisites (chart dependencies, OCI-ref checks) stay in force.
+
 .PHONY: install-multicluster
-install-multicluster: ## Prepare a VMaaS workload cluster, then install OSAC on management in remote mode
-	@test -r "$(KUBECONFIG)" || { echo "ERROR: KUBECONFIG is not readable: $(KUBECONFIG)" >&2; exit 1; }
-	@test -r "$(REMOTE_KUBECONFIG)" || { echo "ERROR: REMOTE_KUBECONFIG is not readable: $(REMOTE_KUBECONFIG)" >&2; exit 1; }
-	@test -f "$(AAP_LICENSE_FILE)" || { echo "ERROR: AAP_LICENSE_FILE not found at $(AAP_LICENSE_FILE)" >&2; exit 1; }
-	@if [ -n "$(REMOTE_API_ADDRESS)" ]; then case "$(REMOTE_API_ADDRESS)" in https://*) ;; *) echo "ERROR: REMOTE_API_ADDRESS must use https://" >&2; exit 1 ;; esac; fi
-	@oc --kubeconfig "$(KUBECONFIG)" get clusterversion version >/dev/null
-	@oc --kubeconfig "$(REMOTE_KUBECONFIG)" get clusterversion version >/dev/null
-	@for kubeconfig in "$(KUBECONFIG)" "$(REMOTE_KUBECONFIG)"; do \
-		if [ "$$(oc --kubeconfig "$$kubeconfig" auth can-i '*' '*')" != yes ]; then \
-			echo "ERROR: cluster-admin access is required for $$kubeconfig" >&2; exit 1; \
+install-multicluster: validate-inputs validate-remote-cluster-render ## Prepare a VMaaS workload cluster, then install OSAC on management in remote mode
+	# Paths stay out of these errors: a local path can carry user or
+	# customer names, and this output reaches terminals and CI logs. The
+	# readability checks below do not prove a kubeconfig parses, and oc
+	# names the file in its own error, so every oc call here discards
+	# stderr and leaves a value-free failure message as the diagnostic.
+	@test -r "$${KUBECONFIG}" || { echo "ERROR: KUBECONFIG is not readable; check the path you supplied" >&2; exit 1; }
+	@test -r "$${REMOTE_KUBECONFIG}" || { echo "ERROR: REMOTE_KUBECONFIG is not readable; check the path you supplied" >&2; exit 1; }
+	@test -f "$${AAP_LICENSE_FILE}" || { echo "ERROR: AAP_LICENSE_FILE not found; check the path you supplied" >&2; exit 1; }
+	@test -r "$${AAP_LICENSE_FILE}" || { echo "ERROR: AAP_LICENSE_FILE is not readable; check the permissions on the path you supplied" >&2; exit 1; }
+	@if [ -n "$${REMOTE_API_ADDRESS}" ]; then case "$${REMOTE_API_ADDRESS}" in https://*) ;; *) echo "ERROR: REMOTE_API_ADDRESS must use https://" >&2; exit 1 ;; esac; fi
+	@oc --kubeconfig "$${KUBECONFIG}" get clusterversion version >/dev/null $(OC_QUERY_STDERR) \
+		|| { echo "ERROR: could not reach the cluster in KUBECONFIG. Is oc logged in?" >&2; exit 1; }
+	@oc --kubeconfig "$${REMOTE_KUBECONFIG}" get clusterversion version >/dev/null $(OC_QUERY_STDERR) \
+		|| { echo "ERROR: could not reach the cluster in REMOTE_KUBECONFIG. Is oc logged in?" >&2; exit 1; }
+	@for entry in "KUBECONFIG:$${KUBECONFIG}" "REMOTE_KUBECONFIG:$${REMOTE_KUBECONFIG}"; do \
+		var="$${entry%%:*}"; kubeconfig="$${entry#*:}"; \
+		if [ "$$(oc --kubeconfig "$$kubeconfig" auth can-i '*' '*' $(OC_QUERY_STDERR))" != yes ]; then \
+			echo "ERROR: cluster-admin access is required for the cluster in $${var}" >&2; exit 1; \
 		fi; \
 	done
-	@hub_api="$$(oc --kubeconfig "$(KUBECONFIG)" config view --minify -o jsonpath='{.clusters[0].cluster.server}')"; \
-	remote_api="$$(oc --kubeconfig "$(REMOTE_KUBECONFIG)" config view --minify -o jsonpath='{.clusters[0].cluster.server}')"; \
-	if [ -z "$$hub_api" ] || [ -z "$$remote_api" ] || [ "$$hub_api" = "$$remote_api" ]; then \
+	@hub_api="$$(oc --kubeconfig "$${KUBECONFIG}" config view --minify -o jsonpath='{.clusters[0].cluster.server}' $(OC_QUERY_STDERR) || true)"; \
+	remote_api="$$(oc --kubeconfig "$${REMOTE_KUBECONFIG}" config view --minify -o jsonpath='{.clusters[0].cluster.server}' $(OC_QUERY_STDERR) || true)"; \
+	if [ -z "$$hub_api" ] || [ -z "$$remote_api" ]; then \
+		echo "ERROR: could not read the API server endpoint from KUBECONFIG or REMOTE_KUBECONFIG. Is oc logged in?" >&2; exit 1; \
+	fi; \
+	if [ "$$hub_api" = "$$remote_api" ]; then \
 		echo "ERROR: KUBECONFIG and REMOTE_KUBECONFIG must specify different API server endpoints" >&2; exit 1; \
 	fi
 	$(MAKE) prepare-remote-cluster NS=$(NS) \
-		REMOTE_KUBECONFIG="$(REMOTE_KUBECONFIG)" \
+		REMOTE_KUBECONFIG="$${REMOTE_KUBECONFIG}" \
 		REMOTE_STORAGE_CLASS="$(REMOTE_STORAGE_CLASS)" \
 		EVPN_VALUES="$(INFRA_VALUES)"
-	$(MAKE) install-infra PLATFORM=openshift PROFILE=vmaas-ci NS=$(NS) \
-		KUBECONFIG="$(KUBECONFIG)" \
-		INFRA_VALUES_EXTRA="-f values/vmaas-ci/multicluster-infra.yaml"
-	$(MAKE) install-osac PLATFORM=openshift PROFILE=vmaas-ci NS=$(NS) \
-		KUBECONFIG="$(KUBECONFIG)" \
-		REMOTE_KUBECONFIG="$(REMOTE_KUBECONFIG)" \
-		REMOTE_API_ADDRESS="$(REMOTE_API_ADDRESS)" \
-		EXTRA_HELM_ARGS="$(EXTRA_HELM_ARGS)"
+	$(MAKE) $(VALIDATED_SKIP_GATE) install-infra PLATFORM=openshift PROFILE=vmaas-ci NS=$(NS) \
+		KUBECONFIG="$${KUBECONFIG}" \
+		INFRA_VALUES_EXTRA="$${INFRA_VALUES_EXTRA}"
+	$(MAKE) $(VALIDATED_SKIP_GATE) install-osac PLATFORM=openshift PROFILE=vmaas-ci NS=$(NS) \
+		KUBECONFIG="$${KUBECONFIG}" \
+		REMOTE_KUBECONFIG="$${REMOTE_KUBECONFIG}" \
+		REMOTE_API_ADDRESS="$${REMOTE_API_ADDRESS}" \
+		EXTRA_HELM_ARGS="$${EXTRA_HELM_ARGS}"
+
+# prepare-remote-cluster renders the workload-cluster charts from the raw
+# infra values only: setup-remote-cluster.sh passes -f $(INFRA_VALUES) and
+# --set osacNamespace, without INFRA_VALUES_EXTRA or INFRA_HELM_ARGS, and it
+# does so after provisioning LVMS/CNV and waiting for readiness. Render the
+# same releases with the same inputs first, so a values failure the parent
+# gate masks (an override that corrects a base value) still stops the flow
+# before any cluster change.
+# NS reaches the osac-infra render as recipe text (--set osacNamespace=$(NS)),
+# so validate it first, as every other target interpolating NS does; this
+# holds when the goal is invoked directly or in parallel as well.
+.PHONY: validate-remote-cluster-render
+validate-remote-cluster-render: validate-ns helm-infra-deps ## Render the workload-cluster charts as prepare-remote-cluster will
+	@source scripts/lib.sh && render_chart_offline osac-deps $(DEPS_CHART) \
+		-f $(INFRA_VALUES) \
+	|| { echo "ERROR: invalid installer inputs for the workload-cluster osac-deps render; no cluster changes were made. Fix the values reported above and retry." >&2; exit 1; }
+	@source scripts/lib.sh && render_chart_offline osac-infra $(INFRA_CHART) \
+		-f $(INFRA_VALUES) \
+		--set osacNamespace=$(NS) \
+	|| { echo "ERROR: invalid installer inputs for the workload-cluster osac-infra render; no cluster changes were made. Fix the values reported above and retry." >&2; exit 1; }
 
 .PHONY: prepare-remote-cluster
-prepare-remote-cluster: helm-infra-deps ## Prepare the remote VMaaS workload cluster without changing management
-	@test -r "$(REMOTE_KUBECONFIG)" || { echo "ERROR: REMOTE_KUBECONFIG is not readable: $(REMOTE_KUBECONFIG)" >&2; exit 1; }
-	@oc --kubeconfig "$(REMOTE_KUBECONFIG)" get clusterversion version >/dev/null
-	REMOTE_KUBECONFIG="$(REMOTE_KUBECONFIG)" \
+prepare-remote-cluster: validate-ns helm-infra-deps ## Prepare the remote VMaaS workload cluster without changing management
+	@test -r "$${REMOTE_KUBECONFIG}" || { echo "ERROR: REMOTE_KUBECONFIG is not readable; check the path you supplied" >&2; exit 1; }
+	@oc --kubeconfig "$${REMOTE_KUBECONFIG}" get clusterversion version >/dev/null $(OC_QUERY_STDERR) \
+		|| { echo "ERROR: could not reach the cluster in REMOTE_KUBECONFIG. Is oc logged in?" >&2; exit 1; }
+	REMOTE_KUBECONFIG="$${REMOTE_KUBECONFIG}" \
 	REMOTE_STORAGE_CLASS="$(REMOTE_STORAGE_CLASS)" \
 	EVPN_VALUES="$(EVPN_VALUES)" \
 	INSTALLER_NAMESPACE="$(NS)" \
@@ -725,8 +1282,40 @@ uninstall: uninstall-osac uninstall-infra ## Full uninstall: osac + infra (PLATF
 METERING_IT_IMAGE := localhost/metering-service:it
 METERING_IT_IMAGE_ARGS := --set metering.image.repository=localhost/metering-service --set metering.image.tag=it --set metering.image.pullPolicy=Never
 
+.PHONY: test-platform-images
+test-platform-images: validate-ns ## Build and load the API, metering and operator images used by integration suites
+	$(call kind-container-build,--build-arg GODEBUG=$(GODEBUG) -t localhost/fulfillment-service:it -f ../fulfillment-service/Containerfile ..)
+	$(call kind-load-image,localhost/fulfillment-service:it)
+	$(call kind-container-build,--build-arg GODEBUG=$(GODEBUG) -t $(METERING_IT_IMAGE) -f ../osac-metering/metering-service/Containerfile ..)
+	$(call kind-load-image,$(METERING_IT_IMAGE))
+	$(call kind-container-build,--build-arg GODEBUG=$(GODEBUG) -t localhost/osac-operator:it -f ../osac-operator/Containerfile ..)
+	$(call kind-load-image,localhost/osac-operator:it)
+
+BMF_IT_IMAGE := localhost/bmf-operator:it
+BMF_TEST_PHASES := $(filter bmf bmf-netbox,$(SUITE))
+ifeq ($(SUITE)/$(BMF_NETBOX_TEST),bmf/true)
+BMF_TEST_PHASES += bmf-netbox
+endif
+
+.PHONY: bmf-test-images
+bmf-test-images: ## Build images for the BMF Kind suites (SUITE=bmf|bmf-netbox)
+ifeq ($(BMF_TEST_PHASES),)
+	$(error bmf-test-images requires SUITE=bmf or SUITE=bmf-netbox)
+endif
+	$(call kind-container-build,--build-arg GODEBUG=$(GODEBUG) -t $(BMF_IT_IMAGE) -f ../bare-metal-fulfillment-operator/Containerfile ..)
+	$(call kind-container-build,--build-arg GODEBUG=$(GODEBUG) -t $(METERING_IT_IMAGE) -f ../osac-metering/metering-service/Containerfile ..)
+
 .PHONY: test
-test: ## Run integration tests (SUITE= required: all|fulfillment|compute-storage|operator|bmf)
+test: validate-ns ## Run integration tests (SUITE= required: all|fulfillment|compute-storage|operator|bmf|bmf-netbox|caas)
+ifeq ($(SUITE),caas)
+# The suite supplies its defaults when the installer selected the kubeconfig.
+ifeq ($(KUBECONFIG_DEFAULTED),true)
+	env -u KUBECONFIG $(MAKE) -C ../tests/integration/caas test
+else
+	kubeconfig="$$(python3 -c 'import os; print(os.pathsep.join(os.path.join(os.getcwd(), p) if p else p for p in os.environ["KUBECONFIG"].split(os.pathsep)))')"; \
+	$(MAKE) -C ../tests/integration/caas test KUBECONFIG="$$kubeconfig"
+endif
+endif
 ifeq ($(SUITE),all)
 	$(MAKE) test SUITE=fulfillment
 	$(MAKE) test SUITE=operator
@@ -737,61 +1326,103 @@ ifneq ($(strip $(FULFILLMENT_IT_REPORT_DIR)),)
 # A reused local output directory must not retain old reports for phases a failed run never reaches.
 	rm -f $(foreach phase,$(if $(filter fulfillment,$(SUITE)),service-only networking-operator bmaas-disabled) compute-storage,"$(abspath $(FULFILLMENT_IT_REPORT_DIR)/$(phase).json)")
 endif
-# Exercise event-driven reconciliation without full synchronization in every test phase.
-	python3 -m unittest discover -s ../fulfillment-service/it/testdata -p test_compute_storage_aap.py
-	$(call kind-container-build,--build-arg GODEBUG=$(GODEBUG) -t localhost/fulfillment-service:it -f ../fulfillment-service/Containerfile ..)
-	$(call kind-load-image,localhost/fulfillment-service:it)
-	$(call kind-container-build,--build-arg GODEBUG=$(GODEBUG) -t $(METERING_IT_IMAGE) -f ../osac-metering/metering-service/Containerfile ..)
-	$(call kind-load-image,$(METERING_IT_IMAGE))
-	$(call kind-container-build,--build-arg GODEBUG=$(GODEBUG) -t localhost/osac-operator:it -f ../osac-operator/Containerfile ..)
-	$(call kind-load-image,localhost/osac-operator:it)
+ifneq ($(strip $(JUNIT_REPORT_DIR)),)
+# Same contract for the JUnit phase reports CI merges into one junit.xml.
+	rm -f $(foreach phase,$(if $(filter fulfillment,$(SUITE)),service-only networking-operator bmaas-disabled) compute-storage,"$(abspath $(JUNIT_REPORT_DIR)/$(phase).xml)")
 endif
 ifeq ($(SUITE),fulfillment)
-	$(MAKE) install-osac PLATFORM=$(PLATFORM) PROFILE=$(PROFILE) NS=$(NS) \
-		EXTRA_HELM_ARGS="--set service.images.service.repository=localhost/fulfillment-service --set service.images.service.tag=it --set service.images.service.pullPolicy=Never --set service.controller.sync=false --set operator.enabled=false --set global.networking.provisioningEnabled=false $(MCP_TEST_HELM_ARGS) $(METERING_IT_IMAGE_ARGS)"
+ifeq ($(MCP_TEST_ENABLED),true)
+	KUBECONFIG="$$KIND_KUBECONFIG" MCP_RESOURCE_URL="$(MCP_TEST_URL)/" \
+		python3 scripts/prepare-mcp-scope-regression.py $(KIND_CLUSTER_NAME)
+	$(MAKE) install-infra PLATFORM=$(PLATFORM) PROFILE=$(PROFILE) NS=$(NS)
+endif
+endif
+# Exercise event-driven reconciliation without full synchronization in every test phase.
+	cd ../fulfillment-service && go test -race ./it/testdata/computestorageaap
+	$(MAKE) test-platform-images
+endif
+ifeq ($(SUITE),fulfillment)
 # OSAC and BMF CRDs come from the installed charts. Only HostedCluster is external.
-	kubectl apply --server-side --field-manager=helm --force-conflicts \
-		-f ../fulfillment-service/it/crds/hostedclusters.hypershift.openshift.io.yaml
 # No operator runs in this phase: the specs report networking and tenant status
 # through the private API as the operator's feedback controllers would, so a
 # running operator would race them. The networking-operator phase covers it.
-	cd ../fulfillment-service && KIND_CLUSTER="$(KIND_CLUSTER_NAME)" IT_HTTPS_PORT="$(FULFILLMENT_IT_HTTPS_PORT)" IT_MCP_DEPLOYED_URL="$(MCP_TEST_URL)" ginkgo run $(call fulfillment-json-report,service-only) --timeout 1h15m -v --skip 'Networking with operator|ComputeInstance storage handoff' $(FULFILLMENT_GINKGO_ARGS) it
 	$(MAKE) install-osac PLATFORM=$(PLATFORM) PROFILE=$(PROFILE) NS=$(NS) \
-		EXTRA_HELM_ARGS="--set service.enabled=true --set service.images.service.repository=localhost/fulfillment-service --set service.images.service.tag=it --set service.images.service.pullPolicy=Never --set service.controller.sync=false --set operator.enabled=true --set operator.image.repository=localhost/osac-operator --set operator.image.tag=it --set operator.image.pullPolicy=Never --set operator.controllers.tenant=false --set operator.controllers.storage=false --set operator.controllers.volume=false --set operator.controllers.networking=true --set operator.controllers.computeInstance=false --set operator.controllers.clusterOrder=false --set operator.networkManagers.enabled=false --set global.services.bmaas.enabled=false --set global.services.maas.enabled=false --set global.networking.provisioningEnabled=false $(METERING_IT_IMAGE_ARGS)"
-	cd ../fulfillment-service && KIND_CLUSTER="$(KIND_CLUSTER_NAME)" IT_HTTPS_PORT="$(FULFILLMENT_IT_HTTPS_PORT)" ginkgo run $(call fulfillment-json-report,networking-operator) --timeout 30m -v --label-filter 'networking-operator' it
+		EXTRA_HELM_ARGS="$(FULFILLMENT_SERVICE_ONLY_VALUES)"
+	kubectl apply --server-side --field-manager=helm --force-conflicts \
+		-f ../fulfillment-service/it/crds/hostedclusters.hypershift.openshift.io.yaml
+	cd ../fulfillment-service && KIND_CLUSTER="$(KIND_CLUSTER_NAME)" IT_HTTPS_PORT="$(FULFILLMENT_IT_HTTPS_PORT)" IT_MCP_DEPLOYED_URL="$(MCP_TEST_URL)" IT_MCP_SCOPE_UPGRADE=true ginkgo run $(FULFILLMENT_SERVICE_ONLY_ARGS)
 	$(MAKE) install-osac PLATFORM=$(PLATFORM) PROFILE=$(PROFILE) NS=$(NS) \
-		EXTRA_HELM_ARGS="--set service.images.service.repository=localhost/fulfillment-service --set service.images.service.tag=it --set service.images.service.pullPolicy=Never --set service.controller.sync=false --set global.services.bmaas.enabled=false --set operator.enabled=false --set global.networking.provisioningEnabled=false $(METERING_IT_IMAGE_ARGS)"
-	cd ../fulfillment-service && KIND_CLUSTER="$(KIND_CLUSTER_NAME)" IT_HTTPS_PORT="$(FULFILLMENT_IT_HTTPS_PORT)" IT_TEST_SUITE=bmaas-disabled ginkgo run $(call fulfillment-json-report,bmaas-disabled) --timeout 1h -v --focus 'Service enablement' it
+		EXTRA_HELM_ARGS="--set service.enabled=true --set service.images.service.repository=localhost/fulfillment-service --set service.images.service.tag=it --set service.images.service.pullPolicy=Never --set service.controller.sync=false --set operator.enabled=true --set operator.image.repository=localhost/osac-operator --set operator.image.tag=it --set operator.image.pullPolicy=Never --set operator.controllers.tenant=false --set operator.controllers.storage=false --set operator.controllers.volume=false --set operator.controllers.networking=true --set operator.controllers.computeInstance=false --set operator.controllers.clusterOrder=false --set operator.networkManagers.enabled=false --set global.services.bmaas.enabled=false --set global.services.maas.enabled=false --set global.networking.provisioningEnabled=false --set global.quota.enabled=true $(METERING_IT_IMAGE_ARGS)"
+	cd ../fulfillment-service && KIND_CLUSTER="$(KIND_CLUSTER_NAME)" IT_HTTPS_PORT="$(FULFILLMENT_IT_HTTPS_PORT)" ginkgo run $(call fulfillment-json-report,networking-operator) $(call junit-report,networking-operator) --timeout 30m --label-filter 'networking-operator' it
+	$(MAKE) install-osac PLATFORM=$(PLATFORM) PROFILE=$(PROFILE) NS=$(NS) \
+		EXTRA_HELM_ARGS="--set service.images.service.repository=localhost/fulfillment-service --set service.images.service.tag=it --set service.images.service.pullPolicy=Never --set service.controller.sync=false --set global.services.bmaas.enabled=false --set operator.enabled=false --set global.networking.provisioningEnabled=false --set global.quota.enabled=true $(METERING_IT_IMAGE_ARGS)"
+	cd ../fulfillment-service && KIND_CLUSTER="$(KIND_CLUSTER_NAME)" IT_HTTPS_PORT="$(FULFILLMENT_IT_HTTPS_PORT)" IT_TEST_SUITE=bmaas-disabled ginkgo run $(call fulfillment-json-report,bmaas-disabled) $(call junit-report,bmaas-disabled) --timeout 1h --focus 'Service enablement' it
 endif
 ifneq ($(filter $(SUITE),fulfillment compute-storage),)
 	$(MAKE) install-osac PLATFORM=$(PLATFORM) PROFILE=$(PROFILE) NS=$(NS) \
-		EXTRA_HELM_ARGS="--set service.enabled=true --set service.images.service.repository=localhost/fulfillment-service --set service.images.service.tag=it --set service.images.service.pullPolicy=Never --set service.controller.sync=false --set operator.enabled=true --set operator.image.repository=localhost/osac-operator --set operator.image.tag=it --set operator.image.pullPolicy=Never --set operator.controllers.tenant=false --set operator.controllers.storage=true --set operator.controllers.volume=false --set operator.controllers.networking=false --set operator.controllers.computeInstance=true --set operator.controllers.clusterOrder=false --set operator.networkManagers.enabled=false --set-string operator.aap.url=http://compute-storage-aap.$(NS).svc.cluster.local:8080/api --set operator.aap.statusPollInterval=1s --set global.services.bmaas.enabled=false --set global.services.maas.enabled=false --set global.networking.provisioningEnabled=false $(METERING_IT_IMAGE_ARGS)"
-	cd ../fulfillment-service && KIND_CLUSTER="$(KIND_CLUSTER_NAME)" IT_HTTPS_PORT="$(FULFILLMENT_IT_HTTPS_PORT)" IT_TEST_SUITE=compute-storage ginkgo run $(call fulfillment-json-report,compute-storage) --timeout 30m -v --label-filter 'compute-storage' it
+		EXTRA_HELM_ARGS="--set service.enabled=true --set service.images.service.repository=localhost/fulfillment-service --set service.images.service.tag=it --set service.images.service.pullPolicy=Never --set service.controller.sync=false --set operator.enabled=true --set operator.image.repository=localhost/osac-operator --set operator.image.tag=it --set operator.image.pullPolicy=Never --set operator.controllers.tenant=false --set operator.controllers.storage=true --set operator.controllers.volume=false --set operator.controllers.networking=false --set operator.controllers.computeInstance=true --set operator.controllers.clusterOrder=false --set operator.networkManagers.enabled=false --set-string operator.aap.url=http://compute-storage-aap.$(NS).svc.cluster.local:8080/api --set operator.aap.statusPollInterval=1s --set global.services.bmaas.enabled=false --set global.services.maas.enabled=false --set global.networking.provisioningEnabled=false --set global.quota.enabled=true $(METERING_IT_IMAGE_ARGS)"
+	cd ../fulfillment-service && KIND_CLUSTER="$(KIND_CLUSTER_NAME)" IT_HTTPS_PORT="$(FULFILLMENT_IT_HTTPS_PORT)" IT_TEST_SUITE=compute-storage ginkgo run $(call fulfillment-json-report,compute-storage) $(call junit-report,compute-storage) --timeout 30m --label-filter 'compute-storage' it
 endif
 ifeq ($(SUITE),operator)
+ifneq ($(strip $(JUNIT_REPORT_DIR)),)
+# A reused local output directory must not retain old reports for phases a failed run never reaches.
+	rm -f "$(abspath $(JUNIT_REPORT_DIR)/operator.xml)" "$(abspath $(JUNIT_REPORT_DIR)/networkclass.xml)"
+endif
 	$(call kind-container-build,--build-arg GODEBUG=$(GODEBUG) -t localhost/osac-operator:it -f ../osac-operator/Containerfile ..)
 	$(call kind-load-image,localhost/osac-operator:it)
 	$(call kind-container-build,--build-arg GODEBUG=$(GODEBUG) -t $(METERING_IT_IMAGE) -f ../osac-metering/metering-service/Containerfile ..)
 	$(call kind-load-image,$(METERING_IT_IMAGE))
+	# The AAP base URL is test configuration, not a credential: the bearer
+	# token is never logged. It is set inline, like the compute-storage phase
+	# above, so the operator phase needs no extra values file.
 	$(MAKE) install-osac PLATFORM=$(PLATFORM) PROFILE=$(PROFILE) NS=$(NS) \
-		EXTRA_HELM_ARGS="--set operator.image.repository=localhost/osac-operator --set operator.image.tag=it --set operator.image.pullPolicy=Never --set operator.fulfillment.serverAddress= --set service.enabled=false --set hubAccess.enabled=false --set validation.enabled=false --set global.fulfillmentTrust.enabled=false --set global.networking.provisioningEnabled=false $(METERING_IT_IMAGE_ARGS)"
-	cd ../osac-operator && ginkgo run --timeout 30m -v test/integration
+		EXTRA_HELM_ARGS="--set operator.image.repository=localhost/osac-operator --set operator.image.tag=it --set operator.image.pullPolicy=Never --set operator.fulfillment.serverAddress= --set service.enabled=false --set hubAccess.enabled=false --set validation.enabled=false --set global.fulfillmentTrust.enabled=false --set global.networking.provisioningEnabled=false --set-string operator.aap.url=http://osac-aap-recorder.$(NS).svc.cluster.local:8080/api --set operator.aap.statusPollInterval=1s $(METERING_IT_IMAGE_ARGS)"
+	cd ../osac-operator && IT_TEST_SUITE=operator ginkgo run $(call junit-report,operator) --timeout 30m -v test/integration
 	# Provisioning-enabled phase: the operator resolves NetworkClass manager
 	# registrations (chart-rendered netris and cudn_evpn), which
 	# it skips when provider networking is disabled. No AAP or networking CR is needed.
 	$(MAKE) install-osac PLATFORM=$(PLATFORM) PROFILE=$(PROFILE) NS=$(NS) \
 		EXTRA_HELM_ARGS="--set operator.image.repository=localhost/osac-operator --set operator.image.tag=it --set operator.image.pullPolicy=Never --set operator.fulfillment.serverAddress= --set service.enabled=false --set hubAccess.enabled=false --set validation.enabled=false --set global.fulfillmentTrust.enabled=false --set global.networking.provisioningEnabled=true --set global.networking.fabricManager=netris --set global.networking.k8sManager=cudn_evpn $(METERING_IT_IMAGE_ARGS)"
-	cd ../osac-operator && ginkgo run --timeout 15m -v --label-filter 'networkclass' test/integration
+	cd ../osac-operator && ginkgo run $(call junit-report,networkclass) --timeout 15m -v --label-filter 'networkclass' test/integration
+endif
+ifneq ($(BMF_TEST_PHASES),)
+ifneq ($(strip $(JUNIT_REPORT_DIR)),)
+	rm -f $(foreach phase,$(BMF_TEST_PHASES),"$(abspath $(JUNIT_REPORT_DIR)/$(phase).xml)")
+endif
+# Parallel CI jobs have already loaded the build job's images into Kind.
+ifneq ($(BMF_TEST_IMAGES_PRELOADED),true)
+	$(MAKE) bmf-test-images
+	$(call kind-load-image,$(BMF_IT_IMAGE))
+	$(call kind-load-image,$(METERING_IT_IMAGE))
+endif
+	kubectl apply --server-side --force-conflicts -f ../bare-metal-fulfillment-operator/test/crds/
 endif
 ifeq ($(SUITE),bmf)
-	$(call kind-container-build,--build-arg GODEBUG=$(GODEBUG) -t localhost/bmf-operator:it -f ../bare-metal-fulfillment-operator/Containerfile ..)
-	$(call kind-load-image,localhost/bmf-operator:it)
-	$(call kind-container-build,--build-arg GODEBUG=$(GODEBUG) -t $(METERING_IT_IMAGE) -f ../osac-metering/metering-service/Containerfile ..)
-	$(call kind-load-image,$(METERING_IT_IMAGE))
-	kubectl apply --server-side --force-conflicts -f ../bare-metal-fulfillment-operator/test/crds/
+ifneq ($(strip $(JUNIT_REPORT_DIR)),)
+	rm -f "$(abspath $(JUNIT_REPORT_DIR)/bmaas-networking-enabled.xml)" \
+		"$(abspath $(JUNIT_REPORT_DIR)/bmaas-networking-disabled.xml)"
+endif
+	$(call kind-container-build,--build-arg GODEBUG=$(GODEBUG) -t localhost/osac-operator:it -f ../osac-operator/Containerfile ..)
+	$(call kind-load-image,localhost/osac-operator:it)
 	$(MAKE) install-osac PLATFORM=$(PLATFORM) PROFILE=$(PROFILE) NS=$(NS) \
-		EXTRA_HELM_ARGS="--set global.services.bmaas.enabled=true --set bmf.replicaCount=1 --set bmf.image.repository=localhost/bmf-operator --set bmf.image.tag=it --set bmf.image.pullPolicy=Never --set bmf.secretAPI.url= --set operator.enabled=false --set operator.networkManagers.enabled=true --set service.enabled=false --set hubAccess.enabled=false --set validation.enabled=false --set global.networking.provisioningEnabled=false $(METERING_IT_IMAGE_ARGS)"
-	cd ../bare-metal-fulfillment-operator && ginkgo run --timeout 30m -v test/integration
+		EXTRA_HELM_ARGS="--set global.services.bmaas.enabled=true --set bmf.replicaCount=1 --set bmf.image.repository=localhost/bmf-operator --set bmf.image.tag=it --set bmf.image.pullPolicy=Never --set bmf.secretAPI.url= --set operator.enabled=false --set operator.networkManagers.enabled=true --set service.enabled=false --set hubAccess.enabled=false --set validation.enabled=false --set global.networking.provisioningEnabled=true $(METERING_IT_IMAGE_ARGS)"
+	cd ../bare-metal-fulfillment-operator && ginkgo run $(call junit-report,bmf) --timeout 30m -v --label-filter '!bmf-netbox' test/integration
+	# Keep the cluster-mutating phases in a script so dry-run never executes the block.
+	METERING_IT_IMAGE_ARGS='$(METERING_IT_IMAGE_ARGS)' \
+	JUNIT_REPORT_DIR="$(if $(strip $(JUNIT_REPORT_DIR)),$(abspath $(JUNIT_REPORT_DIR)))" \
+		./scripts/test-bmf-handoff.sh
+endif
+ifneq ($(filter bmf-netbox,$(BMF_TEST_PHASES)),)
+	./scripts/test-bmf-netbox-fixtures.sh
+	$(MAKE) install-osac PLATFORM=$(PLATFORM) PROFILE=$(PROFILE) NS=$(NS) \
+		INSTANCE_VALUES_EXTRA="$${INSTANCE_VALUES_EXTRA} -f ../bare-metal-fulfillment-operator/test/integration/testdata/netbox-values.yaml" \
+		EXTRA_HELM_ARGS="--set bmf.netbox.bmhNamespace=$(NS) \
+			--set bmf.netbox.url=http://bmf-netbox-fixture.$(NS).svc.cluster.local:8080 \
+			--set bmf.secretAPI.url=https://bmf-secret-api-fixture.$(NS).svc.cluster.local:8443 \
+			--set service.auth.issuerUrl=https://bmf-secret-api-fixture.$(NS).svc.cluster.local:8443/realms/osac \
+			--set bmf.secretAPI.issuerUrl=https://bmf-secret-api-fixture.$(NS).svc.cluster.local:8443/realms/osac \
+			$(METERING_IT_IMAGE_ARGS)"
+	cd ../bare-metal-fulfillment-operator && BMF_NETBOX_IT_NAMESPACE="$(NS)" ginkgo run $(call junit-report,bmf-netbox) --timeout 30m -v --label-filter bmf-netbox test/integration
 endif
 
 ##@ Charts
@@ -824,7 +1455,11 @@ $(INFRA_DEP_ARCHIVES):
 endif
 
 .PHONY: helm-devstack-deps
-helm-devstack-deps: ## Build osac-devstack Helm dependencies
+helm-devstack-deps: $(DEVSTACK_DEP_ARCHIVES) ## Build osac-devstack Helm dependencies
+	rm -f $(CHARTS)/osac-devstack/charts/osac-ui-*.tgz
+	helm package ../osac-ui/charts/ui --destination $(CHARTS)/osac-devstack/charts
+
+$(DEVSTACK_DEP_ARCHIVES):
 	@for repo in $(DEVSTACK_DEP_REPOS); do \
 		helm repo add "$${repo%%=*}" "$${repo#*=}" --force-update || exit 1; \
 	done
@@ -851,10 +1486,11 @@ csi-render-test: helm-deps helm-infra-deps ## Verify CSI and storage-provider ch
 		default_operator_render="$$(mktemp)"; \
 		full_render="$$(mktemp)"; \
 		custom_render="$$(mktemp)"; \
+		controller_render="$$(mktemp)"; \
 		node_render="$$(mktemp)"; \
 		infra_render="$$(mktemp)"; \
 		error_render="$$(mktemp)"; \
-		trap 'rm -f "$$caas_render" "$$vmaas_render" "$$default_operator_render" "$$full_render" "$$custom_render" "$$node_render" "$$infra_render" "$$error_render"' EXIT; \
+		trap 'rm -f "$$caas_render" "$$vmaas_render" "$$default_operator_render" "$$full_render" "$$custom_render" "$$controller_render" "$$node_render" "$$infra_render" "$$error_render"' EXIT; \
 		assert_helm_failure() { \
 			expected="$$1"; shift; \
 			if "$$@" >/dev/null 2>"$$error_render"; then \
@@ -905,16 +1541,39 @@ csi-render-test: helm-deps helm-infra-deps ## Verify CSI and storage-provider ch
 			--set operator.fulfillment.configMap.name=osac-custom-fulfillment-config > "$$custom_render"; \
 		rg -q '^  name: "?osac-custom-fulfillment-config"?$$' "$$custom_render"; \
 		helm template csi-driver ../osac-csi-driver/charts/csi-driver \
+			--show-only templates/controller-deployment.yaml \
+			--set namespace=osac-csi \
+			--set global.fulfillmentTrust.enabled=true \
+			--set global.fulfillmentTrust.clusterOrderUID=test-order-1 \
+			--set global.fulfillmentTrust.tenant=test-tenant \
+			--set global.fulfillmentTrust.admission.image.tag=v0.0.1 \
+			--set controller.fulfillment.configMap.name=osac-csi-fulfillment-config \
+			--set controller.fulfillment.credentials.secretName=osac-csi-driver-credentials \
+			--set controller.fulfillment.allowStub=false > "$$controller_render"; \
+		rg -Fq -- '--fulfillment-endpoint=$$(OSAC_FULFILLMENT_ENDPOINT)' "$$controller_render"; \
+		rg -Fq -- '--fulfillment-issuer-url=$$(OSAC_FULFILLMENT_ISSUER_URL)' "$$controller_render"; \
+		rg -Fq -- '--fulfillment-client-id=$$(FULFILLMENT_CLIENT_ID)' "$$controller_render"; \
+		rg -Fq -- '--fulfillment-ca-file=/etc/osac-csi/fulfillment-ca/bundle.pem' "$$controller_render"; \
+		rg -q 'name: osac-csi-fulfillment-config' "$$controller_render"; \
+		rg -q 'secretName: osac-csi-driver-credentials' "$$controller_render"; \
+		rg -q 'name: fulfillment-ca' "$$controller_render"; \
+		helm template csi-driver ../osac-csi-driver/charts/csi-driver \
 			--show-only templates/node-daemonset.yaml \
 			--set namespace=osac-csi \
+			--set global.fulfillmentTrust.enabled=true \
+			--set global.fulfillmentTrust.clusterOrderUID=test-order-1 \
+			--set global.fulfillmentTrust.tenant=test-tenant \
+			--set global.fulfillmentTrust.admission.image.tag=v0.0.1 \
 			--set controller.fulfillment.configMap.name=osac-csi-fulfillment-config \
 			--set controller.fulfillment.credentials.secretName=osac-csi-driver-credentials \
 			--set controller.fulfillment.allowStub=false > "$$node_render"; \
-		rg -Fq -- '--fulfillment-endpoint=$$(OSAC_FULFILLMENT_ENDPOINT)' "$$node_render"; \
-		rg -Fq -- '--fulfillment-issuer-url=$$(OSAC_FULFILLMENT_ISSUER_URL)' "$$node_render"; \
-		rg -Fq -- '--fulfillment-client-id=$$(FULFILLMENT_CLIENT_ID)' "$$node_render"; \
-		rg -q 'name: osac-csi-fulfillment-config' "$$node_render"; \
-		rg -q 'secretName: osac-csi-driver-credentials' "$$node_render"; \
+		rg -Fq -- '--node-only' "$$node_render"; \
+		rg -Fq -- '--node-state-dir=/csi/osac/volumes' "$$node_render"; \
+		rc=0; rg -q -- '--fulfillment-|osac-csi-fulfillment-config|OSAC_FULFILLMENT_|FULFILLMENT_CLIENT_ID|osac-csi-driver-credentials|fulfillment-credentials|fulfillment-ca' "$$node_render" || rc=$$?; \
+		if [ "$$rc" -ne 1 ]; then \
+			printf 'Unexpected fulfillment reference or rg error (rc=%s) in node-daemonset render\n' "$$rc" >&2; \
+			exit 1; \
+		fi; \
 		helm template osac-infra $(INFRA_CHART) \
 			--values values/caas-ci/infra.yaml > "$$infra_render"; \
 		! rg -q 'osac-infra-create-csi-creds|osac-csi-driver-credentials' "$$infra_render"; \
@@ -928,7 +1587,7 @@ fulfillment-trust-render-test: helm-deps ## Check verified fulfillment transport
 	python3 scripts/test-fulfillment-trust-render.py
 
 .PHONY: service-account-idp-render-test
-service-account-idp-render-test: helm-infra-deps ## Check service-account management credentials and realm permissions
+service-account-idp-render-test: helm-infra-deps helm-osac-deps ## Check service-account management credentials and realm permissions
 	python3 scripts/test-service-account-idp-render.py
 
 .PHONY: metering-auth-render-test
@@ -939,9 +1598,23 @@ metering-auth-render-test: helm-deps ## Check metering service-account auth rend
 event-publisher-render-test: helm-deps ## Check the event publisher and metering topic wiring renders
 	python3 scripts/test-event-publisher-render.py
 
+.PHONY: billing-render-test
+billing-render-test: helm-osac-deps ## Check billing provider config renders and validates
+	uv run --project .. python scripts/test-billing-render.py
+
 .PHONY: mce-render-test
 mce-render-test: helm-infra-deps ## Check disabled MCE defaults, explicit enablement, and CaaS inheritance
 	uv run --project .. python scripts/test-mce-render.py
+
+.PHONY: mcp-keycloak-test
+mcp-keycloak-test: helm-infra-deps ## Test MCP Keycloak scope and mapper reconciliation
+	@command -v helm >/dev/null 2>&1 || { printf '%s\n' 'ERROR: helm is required for the MCP Keycloak chart-render test' >&2; exit 1; }
+	@python3 -c 'import yaml' >/dev/null 2>&1 || { printf '%s\n' 'ERROR: PyYAML is required for the MCP Keycloak chart-render test' >&2; exit 1; }
+	python3 scripts/test-mcp-keycloak-reconciliation.py
+
+.PHONY: lvms-optional-path-render-test
+lvms-optional-path-render-test: ## Check the OSAC-managed LVMS worker allowlist renders
+	uv run --project .. python scripts/test-lvms-optional-path-render.py
 
 .PHONY: evpn-render-test
 evpn-render-test: helm-infra-deps ## Check EVPN host networking renders
@@ -959,6 +1632,14 @@ dev-full-render-test: helm-deps helm-infra-deps ## Check dev-full TLS and Helm p
 openbao-security-context-test: helm-infra-deps ## Check OpenBao securityContext renders numeric UID on Kind, omits on OpenShift
 	./scripts/test-openbao-security-context.sh
 
+.PHONY: ensure-inotify
+# Make 3.81 cannot combine target-specific override and export. Export the
+# variable separately; only this target assigns its resolved provider value.
+export _INOTIFY_PROVIDER
+ensure-inotify: override _INOTIFY_PROVIDER := $(KIND_RUNTIME_PROVIDER)
+ensure-inotify: ## Opt in to native Linux host inotify preparation (floor 512)
+	@source scripts/lib.sh && ensure_inotify_instances
+
 .PHONY: infra-ready-wait-test
 infra-ready-wait-test: ## Check install-infra waits for the issuer, PostgreSQL and Kafka when the profile creates them (stub kubectl)
 	bash scripts/test-infra-ready-wait.sh
@@ -966,6 +1647,10 @@ infra-ready-wait-test: ## Check install-infra waits for the issuer, PostgreSQL a
 .PHONY: kind-runtime-test
 kind-runtime-test: ## Check Kind runtime, sudo, image loading, and cluster cleanup with command stubs
 	python3 scripts/test-kind-runtime.py
+
+.PHONY: dev-full-fedora-test
+dev-full-fedora-test: ## Check Mac Fedora image build/load and catalog create/upgrade contracts
+	python3 scripts/test-dev-full-fedora.py
 
 .PHONY: bmf-netbox-render-test
 bmf-netbox-render-test: helm-deps ## Check NetBox, Metal3 management, and Secret API Helm wiring
@@ -980,7 +1665,7 @@ chart-name-independence-render-test: helm-osac-deps ## Check cross-chart secret/
 	uv run --project .. python scripts/test-chart-name-independence-render.py
 
 .PHONY: helm-validate
-helm-validate: helm-lint service-account-idp-render-test csi-render-test helm-networking-test netris-ca-lifecycle-test fulfillment-trust-render-test fulfillment-auth-test metering-auth-render-test event-publisher-render-test mce-render-test evpn-render-test dev-full-render-test openbao-security-context-test bmf-netbox-render-test chart-name-independence-render-test ## Validate all charts (lint + template)
+helm-validate: helm-lint service-account-idp-render-test csi-render-test helm-networking-test netris-ca-lifecycle-test network-class-step-test input-validation-test fulfillment-trust-render-test fulfillment-auth-test metering-auth-render-test event-publisher-render-test billing-render-test mce-render-test mcp-keycloak-test lvms-optional-path-render-test evpn-render-test dev-full-render-test openbao-security-context-test bmf-netbox-render-test chart-name-independence-render-test ## Validate all charts (lint + template)
 	@# bmaas-netbox-ci layers bmaas-ci as its base (see the profile-selection
 	@# block); validate the same combination the installer deploys.
 	@for d in values/*/; do \
@@ -1002,9 +1687,14 @@ helm-validate: helm-lint service-account-idp-render-test csi-render-test helm-ne
 
 .PHONY: helm-networking-test
 helm-networking-test: helm-deps ## Test global.networking values, validation, and networking manifests
-	python3 scripts/test-networking-values.py
+	uv run --project .. python scripts/test-networking-values.py
 	python3 scripts/test_it_networking_checks.py
+	uv run --with ansible-core --project .. python scripts/test-networking-provisioning-overlay.py
 
 .PHONY: network-class-step-test
 network-class-step-test: ## Test the installer NetworkClass step against a fake fulfillment API
 	python3 scripts/test-network-class-step.py
+
+.PHONY: input-validation-test
+input-validation-test: helm-deps helm-infra-deps ## Test the upfront input-validation gate wiring and schema rejections
+	./scripts/test-input-validation.sh

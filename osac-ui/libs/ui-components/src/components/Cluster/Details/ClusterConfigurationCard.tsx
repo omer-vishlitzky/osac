@@ -1,77 +1,81 @@
+import { useState } from 'react';
 import {
+  Button,
   Card,
   CardBody,
+  CardHeader,
   CardTitle,
   DescriptionList,
   DescriptionListDescription,
   DescriptionListGroup,
   DescriptionListTerm,
-  Flex,
-  FlexItem,
-  Skeleton,
+  Divider,
+  Stack,
+  StackItem,
 } from '@patternfly/react-core';
 
 import type { Cluster } from '@osac/types';
 
-import { useClusterVersion } from '../../../api/v1/cluster-versions';
-import { displayValue } from '../../../utils/detailFormatters';
-import { Timestamp } from '../../Primitives/Timestamp';
-import ClusterVersionLifecycleLabel from '../ClusterVersionLifecycleLabel';
+import ClusterNodeSetsSection from './ClusterNodeSetsSection';
+import ClusterSettingsSection from './ClusterSettingsSection';
+import ClusterUpgradeHistoryModal from './ClusterUpgradeHistoryModal';
+import ClusterVersionControls from './ClusterVersionControls';
+import { useTranslation } from '../../../hooks/useTranslation';
+import { getClusterUpgradeHistory } from '../ListPage/clusterDisplay';
 
 interface ClusterConfigurationCardProps {
   cluster: Cluster;
 }
 
 export const ClusterConfigurationCard = ({ cluster }: ClusterConfigurationCardProps) => {
-  const catalogItem = cluster.spec?.catalogItem;
-  const { data: clusterVersion, isLoading: isVersionLoading } = useClusterVersion(
-    cluster.spec?.version?.id,
-  );
-  return (
-    <Card isFullHeight>
-      <CardTitle>Cluster configuration</CardTitle>
-      <CardBody>
-        <DescriptionList isCompact>
-          <DescriptionListGroup>
-            <DescriptionListTerm>Catalog item</DescriptionListTerm>
-            <DescriptionListDescription>
-              {displayValue(catalogItem?.name || catalogItem?.id)}
-            </DescriptionListDescription>
-          </DescriptionListGroup>
-          <DescriptionListGroup>
-            <DescriptionListTerm>Version</DescriptionListTerm>
-            <DescriptionListDescription>
-              {isVersionLoading ? (
-                <Skeleton width="150px" />
-              ) : clusterVersion ? (
-                <Flex
-                  spaceItems={{ default: 'spaceItemsSm' }}
-                  alignItems={{ default: 'alignItemsCenter' }}
-                >
-                  <FlexItem>{displayValue(clusterVersion.spec?.version)}</FlexItem>
-                  <FlexItem>
-                    <ClusterVersionLifecycleLabel clusterVersion={clusterVersion} />
-                  </FlexItem>
-                </Flex>
-              ) : (
-                displayValue(cluster.spec?.version?.name)
-              )}
-            </DescriptionListDescription>
-          </DescriptionListGroup>
+  const { t } = useTranslation();
+  const [clusterHistoryOpen, setClusterHistoryOpen] = useState(false);
+  const upgradeHistory = getClusterUpgradeHistory(cluster);
 
-          <DescriptionListGroup>
-            <DescriptionListTerm>Created</DescriptionListTerm>
-            <DescriptionListDescription>
-              <Timestamp value={cluster.metadata?.creationTimestamp} />
-            </DescriptionListDescription>
-          </DescriptionListGroup>
-          <DescriptionListGroup>
-            <DescriptionListTerm>Creator</DescriptionListTerm>
-            <DescriptionListDescription>
-              {displayValue(cluster.metadata?.creator)}
-            </DescriptionListDescription>
-          </DescriptionListGroup>
-        </DescriptionList>
+  return (
+    <Card variant="secondary" aria-label={t('Cluster version')}>
+      <CardHeader
+        hasWrap
+        actions={{
+          actions: (
+            <Button variant="link" isInline onClick={() => setClusterHistoryOpen(true)}>
+              {t('Upgrade history')}
+            </Button>
+          ),
+          hasNoOffset: true,
+          className: 'pf-v6-u-ml-auto',
+        }}
+      >
+        <CardTitle component="h2" className="pf-v6-u-min-width pf-v6-u-text-break-word">
+          {t('Cluster version')}
+        </CardTitle>
+      </CardHeader>
+      <Divider />
+      <CardBody>
+        <Stack hasGutter>
+          <StackItem>
+            <DescriptionList isCompact aria-label={t('Cluster version')}>
+              <DescriptionListGroup>
+                <DescriptionListTerm>{t('Current')}</DescriptionListTerm>
+                <DescriptionListDescription>
+                  <ClusterVersionControls cluster={cluster} />
+                </DescriptionListDescription>
+              </DescriptionListGroup>
+            </DescriptionList>
+          </StackItem>
+          <StackItem>
+            <ClusterNodeSetsSection cluster={cluster} />
+          </StackItem>
+          <StackItem>
+            <ClusterSettingsSection cluster={cluster} />
+          </StackItem>
+        </Stack>
+        {clusterHistoryOpen && (
+          <ClusterUpgradeHistoryModal
+            attempts={upgradeHistory}
+            onClose={() => setClusterHistoryOpen(false)}
+          />
+        )}
       </CardBody>
     </Card>
   );

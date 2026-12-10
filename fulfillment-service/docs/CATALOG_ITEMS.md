@@ -101,21 +101,22 @@ title: Sandbox Cluster
 description: Small development cluster.
 template:
   name: sandbox
-  shared: true
+  tenant: shared
 published: true
 fields:
   version:
     locked:
       name: 4-17-0
-      shared: true
+      tenant: shared
   node_sets:
     editable:
       default_value:
         items:
           workers:
-            baremetal_instance_type:
-              name: fc430
-              shared: true
+            bare_metal:
+              instance_type:
+                name: fc430
+                tenant: shared
             size: 1
   network:
     pod_cidr:
@@ -166,18 +167,18 @@ title: Standard Virtual Machine
 description: Fedora virtual machine with customizable compute resources and boot-disk size.
 template:
   id: osac.templates.ocp_virt_vm
-  shared: true
+  tenant: shared
 published: true
 fields:
   disk_image:
     locked:
       name: fedora
-      shared: true
+      tenant: shared
   instance_type:
     editable:
       default_value:
         name: u1-small
-        shared: true
+        tenant: shared
   boot_disk:
     size_gib:
       editable:
@@ -228,11 +229,14 @@ The input file can contain multiple documents separated by `---`. Create depende
 
 ### Reference scope
 
-You can reference an object by ID or name. An ID must be visible to you, but does not need `shared`
+You can reference an object by ID or name. An ID must be visible to you, but does not need `tenant`
 or `project` selectors. If you supply both an ID and a name, they must identify the same object.
 
-When using a name, set `shared: true` for an object in the shared tenant. Set `project` to reference
-an object in another project within the same tenant. See
+When using a name, set `tenant: shared` for an object in the shared tenant. Set `project` to reference
+an object in another project within the same tenant. Omitting `project` selects the tenant's default
+project; it does not inherit the catalog item's project. Specify the non-default project for named
+dependencies there, or the lookup may fail or select a same-named object from the default project.
+Legacy `shared: true` remains accepted during the compatibility period. See
 [Object references](API.md#object-references) for the reference format.
 
 Shared catalogs use shared dependencies. Tenant catalogs can use shared objects or objects from
@@ -284,10 +288,20 @@ fields; in YAML, write them as nested mappings.
 | `version` | `--version` | ClusterVersion reference for the OpenShift release |
 | `network.pod_cidr` | `--pod-cidr` | Pod network CIDR (system default: `10.128.0.0/14`) |
 | `network.service_cidr` | `--service-cidr` | Service network CIDR (system default: `172.30.0.0/16`) |
-| `node_sets` | — | Policy for the complete node-set map, including sizes and BareMetalInstanceType references |
+| `node_sets` | — | Policy for the complete node-set map |
 | `network_attachment` | — | Subnet and security-group attachment |
 | `auto_external_ip_attachment` | — | Whether to provision external IP attachments automatically |
 | `add_on_operators` | `--add-on-operator` | Policy for the complete list of published add-on operators |
+
+Templates that declare the `supports_automatic_caas_endpoints` capability
+(the CaaS `ocp_small` and its MaaS wrapper) require automatic API and ingress
+external access. Fulfillment stores `auto_external_ip_attachment: true` for
+these templates. A request or catalog policy that explicitly sets the field
+to `false` is rejected with `InvalidArgument`; do not lock it to `false` in a
+catalog item. Automatic ExternalIPs are created when provider networking is enabled,
+regardless of worker kind. VM-backed clusters always consume pool capacity for two addresses,
+which remain unattached while cluster provisioning is unsupported. When quota enforcement is
+enabled, those two addresses also count against the tenant's quota.
 
 **ComputeInstanceCatalogItem** policies:
 
@@ -371,17 +385,15 @@ resource behavior applies, including compute default-network selection.
 A catalog cannot set an empty locked or default network-attachment list. The `items` wrapper is
 only for policies; resource lists do not use it.
 
-Cluster `node_sets` policies apply to the complete map, also under `items`. A locked map rejects an
-explicit user map; a nonempty user map replaces an editable default in full. Every node set must
-have a positive size and a resolvable BareMetalInstanceType reference. Catalog node-set hardware references and the effective Cluster map are both resolved from
-**shared** BareMetalInstanceTypes after applying policies; a tenant-owned catalog item does not
-make a tenant-only hardware type selectable for CaaS. Tenant-scoped hardware types remain valid
-for non-CaaS BMIs, and CaaS tenant/shared precedence is not defined. A concrete catalog network-attachment policy also requires a fabric
-port on every catalog-selected BareMetalInstanceType. For a request-supplied network attachment,
-fulfillment checks the effective types for fabric ports during cluster creation.
+Cluster `node_sets` policies govern the complete map under `items`. An omitted or empty caller map
+uses the catalog's locked value or editable default. A nonempty caller map is rejected by a locked
+policy and replaces an editable default in full; entries are never merged. Without a caller map or
+catalog value, creation fails because templates do not supply node sets.
 
-When the user omits the map or supplies an empty one, the catalog's locked map or editable default
-is used. Without a catalog value, creation fails: cluster templates never supply node sets.
+Each map must satisfy the [cluster worker requirements](../../docs/architecture/cluster-fulfillment.md#fulfillment-service---cluster-api).
+Bare-metal selections use shared BareMetalInstanceTypes. A concrete catalog network-attachment
+policy requires a fabric port on every catalog-selected bare-metal type; request-supplied attachments
+are checked against the effective map during cluster creation.
 
 Cluster add-on operator policies use the same complete-list semantics:
 
@@ -391,7 +403,7 @@ fields:
     locked:
       items:
         - name: cert-manager
-          shared: true
+          tenant: shared
 ```
 
 The referenced operators must be published platform operators. A locked list is applied when the
@@ -456,9 +468,9 @@ and is visible to you:
 ```bash
 # The catalog fixes the image, so neither command can override it:
 osac create computeinstance --catalog-item <standard-vm-id> \
-  --disk-image another-image --set disk_image.shared=true
+  --disk-image another-image --set disk_image.tenant=shared
 osac create computeinstance --catalog-item <standard-vm-id> \
-  --disk-image fedora --set disk_image.shared=true
+  --disk-image fedora --set disk_image.tenant=shared
 # Error includes: disk_image: field is not editable
 ```
 
@@ -560,11 +572,6 @@ osac create cluster --template sandbox \
 osac create computeinstance --template osac.templates.ocp_virt_vm
 ```
 
-For Cluster creation (including direct-template creation), select a shared BareMetalInstanceType
-by name. The shared `fc430` reference above belongs to the catalog policy, not the template.
-The private CaaS worker BMI path uses the fixed shared `osac.templates.bm_host_provisioning`
-template directly, not an unrestricted `system` passthrough catalog item.
-
 The bare metal CLI subcommand requires `--catalog-item`. To create directly from a template, use
 the API or `osac create -f` with `spec.template`.
 
@@ -654,10 +661,10 @@ the catalog, before deleting a dependency. Other resources may still prevent the
 | Create compute instance catalog item | `POST` | `/api/fulfillment/v1/compute_instance_catalog_items` |
 | Update compute instance catalog item | `PATCH` | `/api/fulfillment/v1/compute_instance_catalog_items/{id}` |
 | Delete compute instance catalog item | `DELETE` | `/api/fulfillment/v1/compute_instance_catalog_items/{id}` |
-| List bare metal instance catalog items | `GET` | `/api/fulfillment/v1/baremetal_instance_catalog_items` |
-| Get bare metal instance catalog item | `GET` | `/api/fulfillment/v1/baremetal_instance_catalog_items/{id}` |
-| Create bare metal instance catalog item | `POST` | `/api/fulfillment/v1/baremetal_instance_catalog_items` |
-| Update bare metal instance catalog item | `PATCH` | `/api/fulfillment/v1/baremetal_instance_catalog_items/{id}` |
-| Delete bare metal instance catalog item | `DELETE` | `/api/fulfillment/v1/baremetal_instance_catalog_items/{id}` |
+| List bare metal instance catalog items | `GET` | `/api/fulfillment/v1/bare_metal_instance_catalog_items` |
+| Get bare metal instance catalog item | `GET` | `/api/fulfillment/v1/bare_metal_instance_catalog_items/{id}` |
+| Create bare metal instance catalog item | `POST` | `/api/fulfillment/v1/bare_metal_instance_catalog_items` |
+| Update bare metal instance catalog item | `PATCH` | `/api/fulfillment/v1/bare_metal_instance_catalog_items/{id}` |
+| Delete bare metal instance catalog item | `DELETE` | `/api/fulfillment/v1/bare_metal_instance_catalog_items/{id}` |
 
 See [Filter expressions](FILTER.md) for filtering and ordering list results.

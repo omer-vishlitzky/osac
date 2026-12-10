@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Button,
@@ -52,7 +52,7 @@ const SecretListPage = () => {
   const { t } = useTranslation();
   const [, setSearchParams] = useSearchParams();
   const [deleteTarget, setDeleteTarget] = useState<Secret>();
-  const { projects, setProjects } = useSession();
+  const { projects, setProjects, role } = useSession();
   const [search, setSearch] = usePageFilter(SEARCH_PARAM);
   const [type, setType, clearTypeFilter] = useArrayPageFilter<TypeFilterValue>(
     TYPE_PARAM,
@@ -63,31 +63,40 @@ const SecretListPage = () => {
 
   const typeFilter = type.map((t) => TYPE_FILTER_TO_ENUM[t]);
 
-  const { data, isLoading, error } = useListResource(Secrets, {
-    filter: cel<Secret>((filter) =>
-      filter.and(
-        projectFilter,
-        search ? filter.field('metadata.name').contains(search) : undefined,
-        type.length
-          ? filter.or(...typeFilter.map((f) => filter.field('type').equals(f)))
-          : undefined,
-      ),
-    ),
-  });
+  // show only shared and system secrets for cloud provider admin
+  const projectAndTenantFilter =
+    role === 'admin'
+      ? cel<Secret>((filter) => filter.field('metadata.tenant').isIn(['shared', 'system']))
+      : projectFilter;
 
-  const { data: totalsData, error: totalsError } = useListResource(Secrets, {
-    filter: projectFilter,
-    limit: 0,
-  });
+  const filter = useMemo(
+    () =>
+      cel<Secret>((filter) =>
+        filter.and(
+          projectAndTenantFilter,
+          search ? filter.field('metadata.name').contains(search) : undefined,
+          type.length
+            ? filter.or(...typeFilter.map((f) => filter.field('type').equals(f)))
+            : undefined,
+        ),
+      ),
+    [projectAndTenantFilter, search, type.length, typeFilter],
+  );
+
+  const {
+    data,
+    isLoading: dataLoading,
+    isPlaceholderData,
+    error,
+  } = useListResource(Secrets, { filter });
 
   const items = data?.items ?? [];
-  const totalItems = totalsData?.total;
-  const hasTotals = totalsData !== undefined && !totalsError;
+  const isLoading = dataLoading || isPlaceholderData;
 
   const handleEdit = (secret: Secret) => navigate(`/secrets/${secret.id}/edit`);
   const handleDelete = (secret: Secret) => setDeleteTarget(secret);
 
-  const isFiltered = Boolean(search || projects.length || typeFilter.length);
+  const isFiltered = Boolean(search || (role !== 'admin' && projects.length) || typeFilter.length);
 
   const showEmptyState = !isLoading && !error && items.length === 0;
 
@@ -107,30 +116,20 @@ const SecretListPage = () => {
     });
   };
 
-  const emptyState =
-    (totalItems ?? 0) === 0 && !isFiltered ? (
-      <EmptyState titleText={t('No secrets found')} headingLevel="h2">
-        <EmptyStateBody>{t('No secrets are available yet.')}</EmptyStateBody>
-      </EmptyState>
-    ) : (
-      <EmptyState titleText={t('No secrets match your filters')} headingLevel="h2">
-        <EmptyStateBody>
-          {t('Try a different project, type, or search term.')}{' '}
-          <Button variant="link" isInline onClick={clearAllFilters}>
-            {t('Clear all filters')}
-          </Button>
-        </EmptyStateBody>
-      </EmptyState>
-    );
-
-  const filteredText = hasTotals
-    ? items.length === totalItems
-      ? t('{{count}} secret', { count: totalItems })
-      : t('{{shown}} of {{count}} secret', {
-          shown: items.length,
-          count: totalItems,
-        })
-    : undefined;
+  const emptyState = !isFiltered ? (
+    <EmptyState titleText={t('No secrets found')} headingLevel="h2">
+      <EmptyStateBody>{t('No secrets are available yet.')}</EmptyStateBody>
+    </EmptyState>
+  ) : (
+    <EmptyState titleText={t('No secrets match your filters')} headingLevel="h2">
+      <EmptyStateBody>
+        {t('Try a different project, type, or search term.')}{' '}
+        <Button variant="link" isInline onClick={clearAllFilters}>
+          {t('Clear all filters')}
+        </Button>
+      </EmptyStateBody>
+    </EmptyState>
+  );
 
   return (
     <>
@@ -156,16 +155,17 @@ const SecretListPage = () => {
         <Stack hasGutter>
           <StackItem>
             <ListPageToolbar
-              filteredText={showEmptyState ? undefined : filteredText}
               isFiltered={isFiltered}
-              onClearAllFilters={clearAllFilters}
+              onClearAllFilters={showEmptyState ? undefined : clearAllFilters}
             >
               <Toolbar>
                 <ToolbarContent>
                   <ToolbarGroup>
-                    <ToolbarItem>
-                      <ProjectFilter />
-                    </ToolbarItem>
+                    {role !== 'admin' && (
+                      <ToolbarItem>
+                        <ProjectFilter />
+                      </ToolbarItem>
+                    )}
                     <TypeFilter type={type} onClear={clearTypeFilter} onToggle={setType} />
                     <ToolbarItem>
                       <SearchInput

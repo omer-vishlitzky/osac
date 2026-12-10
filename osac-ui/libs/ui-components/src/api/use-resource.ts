@@ -33,13 +33,6 @@ type PaginatedListResponse = {
   total: number;
 };
 
-type PaginatedListItems<Output extends DescMessage> =
-  MessageShape<Output> extends {
-    items: infer Items;
-  }
-    ? Items
-    : never;
-
 type PaginatedListService<Input extends DescMessage, Output extends DescMessage> = ResourceService<
   'list',
   Input,
@@ -56,7 +49,10 @@ const FETCH_ALL_PAGE_SIZE = 100;
 type ResourceMutationOptions<Data extends DescMessage, Variables> = Omit<
   UseMutationOptions<MessageShape<Data>, Error, Variables>,
   'mutationFn'
->;
+> & {
+  /** Other services to refresh after the mutation, such as usage after a limit. */
+  invalidate?: readonly { typeName: string }[];
+};
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object';
@@ -107,7 +103,6 @@ export const useListResource = <
   service: ResourceService<'list', Input, Output>,
   request: MessageInitShape<Input> = create(service.method.list.input),
   options: ResourceQueryOptions<Output, SelectedData> = {},
-  select?: (data: MessageShape<Output>) => SelectedData,
 ) => {
   const client = useApiFetch(service);
   const listRequest = create(service.method.list.input, request);
@@ -116,25 +111,20 @@ export const useListResource = <
     ...options,
     queryKey: [service.typeName, 'list', request],
     queryFn: () => client.list(listRequest),
-    select,
     placeholderData: keepPreviousData,
   });
 };
 
 /** Loads every item matching the filter, managing offset and limit internally. */
-export const useListAllResources = <
-  Input extends DescMessage,
-  Output extends DescMessage,
-  SelectedData = MessageShape<Output>,
->(
+export const useListAllResources = <Input extends DescMessage, Output extends DescMessage>(
   service: PaginatedListService<Input, Output>,
   filter?: string,
-  options: ResourceQueryOptions<Output, SelectedData> = {},
+  options: ResourceQueryOptions<Output> = {},
 ) => {
   const client = useApiFetch<ResourceService<'list', Input, Output>>(service);
   const listRequest = create(service.method.list.input);
 
-  return useQuery<MessageShape<Output>, unknown, PaginatedListItems<Output>>({
+  return useQuery<MessageShape<Output>, unknown>({
     ...options,
     queryKey: [service.typeName, 'list', { filter }, 'all'],
     queryFn: async ({ signal }) => {
@@ -149,10 +139,8 @@ export const useListAllResources = <
         page = await listPage(items.length);
         items.push(...page.items);
       }
-      return { ...page, items, size: items.length };
+      return { ...page, items, size: items.length } as MessageShape<Output>;
     },
-    select: (response) =>
-      (response as MessageShape<Output> & { items: PaginatedListItems<Output> }).items,
     placeholderData: keepPreviousData,
   });
 };
@@ -177,13 +165,17 @@ export const useCreateResource = <Input extends DescMessage, Output extends Desc
 ) => {
   const client = useApiFetch(service);
   const queryClient = useQueryClient();
+  const { invalidate = [], onSuccess, ...mutationOptions } = options;
 
   return useMutation({
-    ...options,
+    ...mutationOptions,
     mutationFn: (request) => client.create(request),
     onSuccess: async (...args) => {
       await queryClient.invalidateQueries({ queryKey: [service.typeName] });
-      await options.onSuccess?.(...args);
+      for (const target of invalidate) {
+        await queryClient.invalidateQueries({ queryKey: [target.typeName] });
+      }
+      await onSuccess?.(...args);
     },
   });
 };
@@ -194,13 +186,20 @@ export const useUpdateResource = <Input extends DescMessage, Output extends Desc
 ) => {
   const client = useApiFetch(service);
   const queryClient = useQueryClient();
+  const { invalidate = [], onSuccess, ...mutationOptions } = options;
 
   return useMutation({
-    ...options,
-    mutationFn: (request) => client.update(buildUpdateRequest(service, request)),
+    ...mutationOptions,
+    mutationFn: (request) => {
+      const updateRequest = buildUpdateRequest(service, request);
+      return client.update(updateRequest);
+    },
     onSuccess: async (...args) => {
       await queryClient.invalidateQueries({ queryKey: [service.typeName] });
-      await options.onSuccess?.(...args);
+      for (const target of invalidate) {
+        await queryClient.invalidateQueries({ queryKey: [target.typeName] });
+      }
+      await onSuccess?.(...args);
     },
   });
 };
@@ -211,13 +210,17 @@ export const useDeleteResource = <Input extends DescMessage, Output extends Desc
 ) => {
   const client = useApiFetch(service);
   const queryClient = useQueryClient();
+  const { invalidate = [], onSuccess, ...mutationOptions } = options;
 
   return useMutation({
-    ...options,
+    ...mutationOptions,
     mutationFn: (request) => client.delete(request),
     onSuccess: async (...args) => {
       await queryClient.invalidateQueries({ queryKey: [service.typeName] });
-      await options.onSuccess?.(...args);
+      for (const target of invalidate) {
+        await queryClient.invalidateQueries({ queryKey: [target.typeName] });
+      }
+      await onSuccess?.(...args);
     },
   });
 };

@@ -218,6 +218,23 @@ var _ = Describe("Validation and Activation", func() {
 	})
 
 	Context("Top-level projects (no parent)", func() {
+		It("activates a reserved project without creating tenant access", func() {
+			project := privatev1.Project_builder{
+				Id: "reserved-project",
+				Metadata: privatev1.Metadata_builder{
+					Name: "system", Tenant: "acme", Creator: "system",
+					Finalizers: []string{finalizers.Controller},
+				}.Build(),
+			}.Build()
+			functionObj.maskCalculator = masks.NewCalculator().Build()
+			mockClient.EXPECT().Update(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, request *privatev1.ProjectsUpdateRequest, _ ...grpc.CallOption) (*privatev1.ProjectsUpdateResponse, error) {
+					Expect(request.GetObject().GetStatus().GetState()).To(Equal(privatev1.ProjectState_PROJECT_STATE_ACTIVE))
+					return &privatev1.ProjectsUpdateResponse{}, nil
+				})
+			Expect(functionObj.Run(ctx, project)).To(Succeed())
+		})
+
 		It("should transition to ACTIVE state", func() {
 			project := privatev1.Project_builder{
 				Id: "project-1",
@@ -305,6 +322,7 @@ var _ = Describe("Validation and Activation", func() {
 				Id: "project-1",
 				Metadata: privatev1.Metadata_builder{
 					Tenant:     "acme",
+					Creator:    "system",
 					Finalizers: []string{finalizers.Controller},
 				}.Build(),
 				Status: privatev1.ProjectStatus_builder{
@@ -312,6 +330,7 @@ var _ = Describe("Validation and Activation", func() {
 				}.Build(),
 			}.Build()
 			functionObj.maskCalculator = masks.NewCalculator().Build()
+			functionObj.projectMembershipsClient = NewMockProjectMembershipsClient(ctrl)
 			keycloakCondition := func(status *privatev1.ProjectStatus) *privatev1.ProjectCondition {
 				for _, condition := range status.GetConditions() {
 					if condition.GetType() == privatev1.ProjectConditionType_PROJECT_CONDITION_TYPE_KEYCLOAK_SYNC {
@@ -1050,6 +1069,32 @@ var _ = Describe("ProjectMembership Creation During Activation", func() {
 		Expect(project.GetStatus().GetState()).To(Equal(privatev1.ProjectState_PROJECT_STATE_PENDING))
 	})
 
+	DescribeTable("activates system-attributed projects without a creator membership", func(name string) {
+		project := privatev1.Project_builder{
+			Id: "project-1",
+			Metadata: privatev1.Metadata_builder{
+				Name: name, Tenant: "acme", Creator: "system",
+			}.Build(),
+			Status: privatev1.ProjectStatus_builder{
+				State: privatev1.ProjectState_PROJECT_STATE_PENDING,
+			}.Build(),
+		}.Build()
+		path := "/" + name
+		if name == "" {
+			path = ""
+		}
+		mockIdpClient.EXPECT().CreateGroup(gomock.Any(), "acme", path+"/system:viewers").Return("viewers-id", nil)
+		mockIdpClient.EXPECT().CreateGroup(gomock.Any(), "acme", path+"/system:managers").Return("managers-id", nil)
+		task := &task{r: functionObj, project: project}
+
+		Expect(task.validateAndActivate(ctx)).To(Succeed())
+		Expect(project.GetStatus().GetState()).To(Equal(privatev1.ProjectState_PROJECT_STATE_ACTIVE))
+		Expect(project.GetMetadata().GetCreator()).To(Equal("system"))
+	},
+		Entry("tenant root", ""),
+		Entry("named private-API project", "admin-project"),
+	)
+
 	It("should not attempt ProjectMembership creation when creator is empty", func() {
 		project := privatev1.Project_builder{
 			Id: "project-1",
@@ -1198,6 +1243,9 @@ var _ = Describe("Deletion Cleanup", func() {
 		Expect(task.delete(ctx)).To(Succeed())
 		Expect(project.GetStatus().GetState()).To(Equal(privatev1.ProjectState_PROJECT_STATE_DELETING))
 		Expect(project.GetStatus().GetMessage()).To(Equal("Waiting for 1 child project(s) to be deleted."))
+		var retryable interface{ RequeueAfter() time.Duration }
+		Expect(errors.As(task.retryErr, &retryable)).To(BeTrue())
+		Expect(retryable.RequeueAfter()).To(Equal(projectChildDeleteRetryDelay))
 		Expect(project.GetMetadata().GetFinalizers()).To(ContainElement(finalizers.Controller))
 	})
 
@@ -1304,7 +1352,7 @@ var _ = Describe("Deletion Cleanup", func() {
 		Expect(project.GetMetadata().GetFinalizers()).ToNot(ContainElement(finalizers.Controller))
 	})
 
-	It("should return error and keep finalizer on transient Keycloak failure", func() {
+	It("should persist pending status and retry on transient Keycloak failure", func() {
 		project := privatev1.Project_builder{
 			Id: "project-1",
 			Metadata: privatev1.Metadata_builder{
@@ -1336,16 +1384,19 @@ var _ = Describe("Deletion Cleanup", func() {
 			project: project,
 		}
 
-		err := task.delete(ctx)
+		Expect(task.delete(ctx)).To(Succeed())
+		err := task.retryErr
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("failed to delete Keycloak groups"))
 		var retryable interface{ RequeueAfter() time.Duration }
 		Expect(errors.As(err, &retryable)).To(BeTrue())
 		Expect(retryable.RequeueAfter()).To(Equal(projectGroupRetryDelay))
+		Expect(project.GetStatus().GetState()).To(Equal(privatev1.ProjectState_PROJECT_STATE_DELETING))
+		Expect(project.GetStatus().GetMessage()).To(Equal("Pending Keycloak group deletion prior to project deletion"))
 		Expect(project.GetMetadata().GetFinalizers()).To(ContainElement(finalizers.Controller))
 	})
 
-	It("should proceed with deletion when memberships exist but all have deletion timestamps", func() {
+	It("should keep the finalizer while memberships are already deleting", func() {
 		project := privatev1.Project_builder{
 			Id: "project-1",
 			Metadata: privatev1.Metadata_builder{
@@ -1368,6 +1419,7 @@ var _ = Describe("Deletion Cleanup", func() {
 			List(gomock.Any(), gomock.Any()).
 			Return(&privatev1.ProjectMembershipsListResponse{
 				Total: 2,
+				Size:  2,
 				Items: []*privatev1.ProjectMembership{
 					privatev1.ProjectMembership_builder{
 						Id: "membership-1",
@@ -1384,16 +1436,7 @@ var _ = Describe("Deletion Cleanup", func() {
 				},
 			}, nil)
 
-		// Should NOT attempt to delete memberships (they're already being deleted)
-		// Should proceed directly to Keycloak cleanup
-
-		mockIdpClient.EXPECT().
-			GetGroupIDByPath(gomock.Any(), "acme", "/test-project").
-			Return("project-group-id", nil)
-
-		mockIdpClient.EXPECT().
-			DeleteGroup(gomock.Any(), "acme", "project-group-id").
-			Return(nil)
+		// Already-deleting memberships remain pending until they disappear.
 
 		task := &task{
 			r:       functionObj,
@@ -1402,13 +1445,11 @@ var _ = Describe("Deletion Cleanup", func() {
 
 		err := task.delete(ctx)
 		Expect(err).ToNot(HaveOccurred())
-		// Should complete deletion and remove finalizer
-		Expect(project.GetMetadata().GetFinalizers()).ToNot(ContainElement(finalizers.Controller))
-		// State should NOT be DELETING
-		Expect(project.GetStatus().GetState()).ToNot(Equal(privatev1.ProjectState_PROJECT_STATE_DELETING))
+		Expect(project.GetMetadata().GetFinalizers()).To(ContainElement(finalizers.Controller))
+		Expect(project.GetStatus().GetState()).To(Equal(privatev1.ProjectState_PROJECT_STATE_DELETING))
 	})
 
-	It("should return error when tenant is missing during deletion", func() {
+	It("should persist pending status and retry when tenant is missing during deletion", func() {
 		project := privatev1.Project_builder{
 			Id: "project-1",
 			Metadata: privatev1.Metadata_builder{
@@ -1435,9 +1476,13 @@ var _ = Describe("Deletion Cleanup", func() {
 			project: project,
 		}
 
-		err := task.delete(ctx)
+		Expect(task.delete(ctx)).To(Succeed())
+		err := task.retryErr
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("failed to delete Keycloak groups"))
+		Expect(err.Error()).To(ContainSubstring("tenant is required"))
+		Expect(project.GetStatus().GetState()).To(Equal(privatev1.ProjectState_PROJECT_STATE_DELETING))
+		Expect(project.GetStatus().GetMessage()).To(Equal("Pending Keycloak group deletion prior to project deletion"))
 		Expect(project.GetMetadata().GetFinalizers()).To(ContainElement(finalizers.Controller))
 	})
 
@@ -1596,7 +1641,7 @@ var _ = Describe("Deletion Cleanup", func() {
 		Expect(project.GetStatus().GetMessage()).To(ContainSubstring("still referenced by other objects"))
 	})
 
-	It("should requeue root project deletion while default networking is still deleting", func() {
+	It("should persist pending status and requeue while default networking is deleting", func() {
 		project := privatev1.Project_builder{
 			Id: "project-1",
 			Metadata: privatev1.Metadata_builder{
@@ -1616,7 +1661,8 @@ var _ = Describe("Deletion Cleanup", func() {
 		}
 
 		task := &task{r: functionObj, project: project}
-		err := task.delete(ctx)
+		Expect(task.delete(ctx)).To(Succeed())
+		err := task.retryErr
 
 		Expect(errors.Is(err, defaultnetworking.ErrResourcesDeleting)).To(BeTrue())
 		var retryable interface{ RequeueAfter() time.Duration }
@@ -1625,6 +1671,8 @@ var _ = Describe("Deletion Cleanup", func() {
 		var backoff interface{ UseExponentialBackoff() bool }
 		Expect(errors.As(err, &backoff)).To(BeTrue())
 		Expect(backoff.UseExponentialBackoff()).To(BeFalse())
+		Expect(project.GetStatus().GetState()).To(Equal(privatev1.ProjectState_PROJECT_STATE_DELETING))
+		Expect(project.GetStatus().GetMessage()).To(Equal("Pending default networking deletion prior to project deletion"))
 	})
 
 	It("should requeue project deletion when archiving fails with FailedPrecondition because workloads still exist", func() {
@@ -1691,7 +1739,70 @@ var _ = Describe("Deletion Cleanup", func() {
 		Expect(project.GetMetadata().GetFinalizers()).To(ContainElement(finalizers.Controller))
 	})
 
-	Context("Cascade deletion of ProjectMemberships", func() {
+	Context("Cascade deletion of project-scoped resources", func() {
+		It("should persist pending secret deletion status before requeueing", func() {
+			project := privatev1.Project_builder{
+				Id: "project-root",
+				Metadata: privatev1.Metadata_builder{
+					Tenant:            "acme",
+					Finalizers:        []string{finalizers.Controller},
+					DeletionTimestamp: timestamppb.Now(),
+				}.Build(),
+			}.Build()
+			secret := privatev1.Secret_builder{
+				Id: "secret-1",
+				Metadata: privatev1.Metadata_builder{
+					Tenant:  "acme",
+					Project: "",
+				}.Build(),
+			}.Build()
+			secretsClient := NewMockSecretsClient(ctrl)
+			reconciler := *functionObj
+			reconciler.secretsClient = secretsClient
+
+			mockClient.EXPECT().
+				List(gomock.Any(), gomock.Any()).
+				Return(&privatev1.ProjectsListResponse{Size: 0}, nil)
+			mockProjectMembershipsClient.EXPECT().
+				List(gomock.Any(), gomock.Any()).
+				Return(&privatev1.ProjectMembershipsListResponse{}, nil)
+			secretsClient.EXPECT().
+				List(gomock.Any(), gomock.Any()).
+				DoAndReturn(func(_ context.Context, req *privatev1.SecretsListRequest, _ ...grpc.CallOption) (*privatev1.SecretsListResponse, error) {
+					Expect(req.GetFilter()).To(ContainSubstring(`this.metadata.tenant == "acme" && this.metadata.project == ""`))
+					return &privatev1.SecretsListResponse{Items: []*privatev1.Secret{secret}, Total: 1, Size: 1}, nil
+				})
+			projectUpdateCalled := false
+			secretsClient.EXPECT().
+				Delete(gomock.Any(), gomock.Any()).
+				DoAndReturn(func(_ context.Context, req *privatev1.SecretsDeleteRequest, _ ...grpc.CallOption) (*privatev1.SecretsDeleteResponse, error) {
+					Expect(req.GetId()).To(Equal("secret-1"))
+					return &privatev1.SecretsDeleteResponse{}, nil
+				})
+			mockClient.EXPECT().
+				Update(gomock.Any(), gomock.Any()).
+				DoAndReturn(func(_ context.Context, req *privatev1.ProjectsUpdateRequest, _ ...grpc.CallOption) (*privatev1.ProjectsUpdateResponse, error) {
+					projectUpdateCalled = true
+					Expect(req.GetObject().GetStatus().GetState()).To(Equal(privatev1.ProjectState_PROJECT_STATE_DELETING))
+					Expect(req.GetObject().GetStatus().GetMessage()).To(Equal("Pending Secret deletion prior to project deletion"))
+					Expect(req.GetUpdateMask().GetPaths()).To(ContainElement("status"))
+					return privatev1.ProjectsUpdateResponse_builder{}.Build(), nil
+				})
+
+			reconciler.maskCalculator = masks.NewCalculator().Build()
+			err := reconciler.Run(ctx, project)
+
+			Expect(projectUpdateCalled).To(BeTrue())
+			Expect(err).To(MatchError("project secrets are still pending deletion"))
+			var retryable interface{ RequeueAfter() time.Duration }
+			Expect(errors.As(err, &retryable)).To(BeTrue())
+			Expect(retryable.RequeueAfter()).To(Equal(projectChildDeleteRetryDelay))
+			var backoff interface{ UseExponentialBackoff() bool }
+			Expect(errors.As(err, &backoff)).To(BeTrue())
+			Expect(backoff.UseExponentialBackoff()).To(BeFalse())
+			Expect(project.GetMetadata().GetFinalizers()).To(ContainElement(finalizers.Controller))
+		})
+
 		It("should cascade-delete memberships and wait for removal", func() {
 			project := privatev1.Project_builder{
 				Id: "project-1",
@@ -1743,6 +1854,67 @@ var _ = Describe("Deletion Cleanup", func() {
 			Expect(project.GetStatus().GetMessage()).To(Equal("Pending ProjectMembership deletion prior to project deletion"))
 		})
 
+		It("should persist pending membership deletion status before requeueing", func() {
+			project := privatev1.Project_builder{
+				Id: "project-1",
+				Metadata: privatev1.Metadata_builder{
+					Name:              "test-project",
+					Tenant:            "acme",
+					Finalizers:        []string{finalizers.Controller},
+					DeletionTimestamp: timestamppb.Now(),
+				}.Build(),
+			}.Build()
+
+			membership := privatev1.ProjectMembership_builder{
+				Id: "membership-1",
+				Metadata: privatev1.Metadata_builder{
+					Project: "test-project",
+					Tenant:  "acme",
+				}.Build(),
+			}.Build()
+
+			projectUpdateCalled := false
+			gomock.InOrder(
+				mockClient.EXPECT().
+					List(gomock.Any(), gomock.Any()).
+					Return(&privatev1.ProjectsListResponse{Size: 0}, nil),
+				mockProjectMembershipsClient.EXPECT().
+					List(gomock.Any(), gomock.Any()).
+					Return(&privatev1.ProjectMembershipsListResponse{
+						Items: []*privatev1.ProjectMembership{membership},
+						Total: 1,
+						Size:  1,
+					}, nil),
+				mockProjectMembershipsClient.EXPECT().
+					Delete(gomock.Any(), gomock.Any()).
+					DoAndReturn(func(_ context.Context, req *privatev1.ProjectMembershipsDeleteRequest, _ ...grpc.CallOption) (*privatev1.ProjectMembershipsDeleteResponse, error) {
+						Expect(req.GetId()).To(Equal("membership-1"))
+						return &privatev1.ProjectMembershipsDeleteResponse{}, nil
+					}),
+				mockClient.EXPECT().
+					Update(gomock.Any(), gomock.Any()).
+					DoAndReturn(func(_ context.Context, req *privatev1.ProjectsUpdateRequest, _ ...grpc.CallOption) (*privatev1.ProjectsUpdateResponse, error) {
+						projectUpdateCalled = true
+						Expect(req.GetObject().GetStatus().GetState()).To(Equal(privatev1.ProjectState_PROJECT_STATE_DELETING))
+						Expect(req.GetObject().GetStatus().GetMessage()).To(Equal("Pending ProjectMembership deletion prior to project deletion"))
+						Expect(req.GetUpdateMask().GetPaths()).To(ContainElement("status"))
+						return privatev1.ProjectsUpdateResponse_builder{}.Build(), nil
+					}),
+			)
+
+			functionObj.maskCalculator = masks.NewCalculator().Build()
+			err := functionObj.Run(ctx, project)
+
+			Expect(projectUpdateCalled).To(BeTrue())
+			Expect(err).To(MatchError("project memberships are still pending deletion"))
+			var retryable interface{ RequeueAfter() time.Duration }
+			Expect(errors.As(err, &retryable)).To(BeTrue())
+			Expect(retryable.RequeueAfter()).To(Equal(projectChildDeleteRetryDelay))
+			var backoff interface{ UseExponentialBackoff() bool }
+			Expect(errors.As(err, &backoff)).To(BeTrue())
+			Expect(backoff.UseExponentialBackoff()).To(BeFalse())
+		})
+
 		It("should proceed with deletion when all memberships are gone", func() {
 			project := privatev1.Project_builder{
 				Id: "project-1",
@@ -1781,7 +1953,7 @@ var _ = Describe("Deletion Cleanup", func() {
 			Expect(project.GetMetadata().GetFinalizers()).ToNot(ContainElement(finalizers.Controller))
 		})
 
-		It("should skip already-deleting memberships and proceed with deletion", func() {
+		It("should wait while memberships are already deleting", func() {
 			project := privatev1.Project_builder{
 				Id: "project-1",
 				Metadata: privatev1.Metadata_builder{
@@ -1814,15 +1986,7 @@ var _ = Describe("Deletion Cleanup", func() {
 					Size:  1,
 				}, nil)
 
-			// Should NOT delete the project membership (already deleting)
-			// Should proceed directly to Keycloak cleanup since we didn't delete anything new
-			mockIdpClient.EXPECT().
-				GetGroupIDByPath(gomock.Any(), "acme", "/test-project").
-				Return("project-group-id", nil)
-
-			mockIdpClient.EXPECT().
-				DeleteGroup(gomock.Any(), "acme", "project-group-id").
-				Return(nil)
+			// Already-deleting memberships remain pending until they disappear.
 
 			task := &task{
 				r:       functionObj,
@@ -1831,8 +1995,8 @@ var _ = Describe("Deletion Cleanup", func() {
 
 			err := task.delete(ctx)
 			Expect(err).NotTo(HaveOccurred())
-			// Should complete deletion instead of waiting
-			Expect(project.GetMetadata().GetFinalizers()).ToNot(ContainElement(finalizers.Controller))
+			Expect(project.GetMetadata().GetFinalizers()).To(ContainElement(finalizers.Controller))
+			Expect(project.GetStatus().GetState()).To(Equal(privatev1.ProjectState_PROJECT_STATE_DELETING))
 		})
 
 		It("should return error when querying for memberships fails", func() {
@@ -1974,6 +2138,12 @@ var _ = Describe("Deletion Cleanup", func() {
 			mockProjectMembershipsClient.EXPECT().
 				Delete(gomock.Any(), gomock.Any()).
 				Return(nil, status.Error(codes.NotFound, "not found"))
+			mockIdpClient.EXPECT().
+				GetGroupIDByPath(gomock.Any(), "acme", "/test-project").
+				Return("project-group-id", nil)
+			mockIdpClient.EXPECT().
+				DeleteGroup(gomock.Any(), "acme", "project-group-id").
+				Return(nil)
 
 			task := &task{
 				r:       functionObj,
@@ -1982,8 +2152,149 @@ var _ = Describe("Deletion Cleanup", func() {
 
 			err := task.delete(ctx)
 			Expect(err).NotTo(HaveOccurred())
+			Expect(project.GetMetadata().GetFinalizers()).ToNot(ContainElement(finalizers.Controller))
+		})
+
+		It("should delete the project's quota rows and requeue before archival", func() {
+			project := privatev1.Project_builder{
+				Id: "project-1",
+				Metadata: privatev1.Metadata_builder{
+					Name:       "test-project",
+					Tenant:     "acme",
+					Finalizers: []string{finalizers.Controller},
+				}.Build(),
+			}.Build()
+			limit := privatev1.QuotaLimit_builder{
+				Id: "limit-1",
+				Metadata: privatev1.Metadata_builder{
+					Name:    "compute-vcpus",
+					Tenant:  "acme",
+					Project: "test-project",
+				}.Build(),
+			}.Build()
+			threshold := privatev1.QuotaThreshold_builder{
+				Id: "threshold-1",
+				Metadata: privatev1.Metadata_builder{
+					Name:    "compute-vcpus",
+					Tenant:  "acme",
+					Project: "test-project",
+				}.Build(),
+			}.Build()
+			mockLimitsClient := NewMockQuotaLimitsClient(ctrl)
+			mockThresholdsClient := NewMockQuotaThresholdsClient(ctrl)
+			reconciler := *functionObj
+			reconciler.quotaLimitsClient = mockLimitsClient
+			reconciler.quotaThresholdsClient = mockThresholdsClient
+
+			// Expect query for children (returns 0)
+			mockClient.EXPECT().
+				List(gomock.Any(), gomock.Any()).
+				Return(&privatev1.ProjectsListResponse{Size: 0}, nil)
+
+			// Expect query for memberships (returns 0)
+			mockProjectMembershipsClient.EXPECT().
+				List(gomock.Any(), gomock.Any()).
+				Return(&privatev1.ProjectMembershipsListResponse{}, nil)
+
+			quotaFilter := `this.metadata.tenant == "acme" && this.metadata.project == "test-project"`
+			mockLimitsClient.EXPECT().
+				List(gomock.Any(), gomock.Any()).
+				DoAndReturn(func(_ context.Context, req *privatev1.QuotaLimitsListRequest, _ ...grpc.CallOption) (*privatev1.QuotaLimitsListResponse, error) {
+					Expect(req.GetFilter()).To(Equal(quotaFilter))
+					return &privatev1.QuotaLimitsListResponse{
+						Items: []*privatev1.QuotaLimit{limit},
+						Total: 1,
+						Size:  1,
+					}, nil
+				})
+			mockLimitsClient.EXPECT().
+				Delete(gomock.Any(), gomock.Any()).
+				DoAndReturn(func(_ context.Context, req *privatev1.QuotaLimitsDeleteRequest, _ ...grpc.CallOption) (*privatev1.QuotaLimitsDeleteResponse, error) {
+					Expect(req.GetId()).To(Equal("limit-1"))
+					return &privatev1.QuotaLimitsDeleteResponse{}, nil
+				})
+			mockThresholdsClient.EXPECT().
+				List(gomock.Any(), gomock.Any()).
+				DoAndReturn(func(_ context.Context, req *privatev1.QuotaThresholdsListRequest, _ ...grpc.CallOption) (*privatev1.QuotaThresholdsListResponse, error) {
+					Expect(req.GetFilter()).To(Equal(quotaFilter))
+					return &privatev1.QuotaThresholdsListResponse{
+						Items: []*privatev1.QuotaThreshold{threshold},
+						Total: 1,
+						Size:  1,
+					}, nil
+				})
+			mockThresholdsClient.EXPECT().
+				Delete(gomock.Any(), gomock.Any()).
+				DoAndReturn(func(_ context.Context, req *privatev1.QuotaThresholdsDeleteRequest, _ ...grpc.CallOption) (*privatev1.QuotaThresholdsDeleteResponse, error) {
+					Expect(req.GetId()).To(Equal("threshold-1"))
+					return &privatev1.QuotaThresholdsDeleteResponse{}, nil
+				})
+
+			task := &task{
+				r:       &reconciler,
+				project: project,
+			}
+
+			err := task.delete(ctx)
+			Expect(err).NotTo(HaveOccurred())
 			Expect(project.GetStatus().GetState()).To(Equal(privatev1.ProjectState_PROJECT_STATE_DELETING))
-			Expect(project.GetStatus().GetMessage()).To(Equal("Pending ProjectMembership deletion prior to project deletion"))
+			Expect(project.GetStatus().GetMessage()).To(Equal("Pending quota row deletion prior to project deletion"))
+			var retryable interface{ RequeueAfter() time.Duration }
+			Expect(errors.As(task.retryErr, &retryable)).To(BeTrue())
+			Expect(retryable.RequeueAfter()).To(Equal(projectChildDeleteRetryDelay))
+			Expect(project.GetMetadata().GetFinalizers()).To(ContainElement(finalizers.Controller))
+		})
+
+		It("should archive the project once its quota rows are gone", func() {
+			project := privatev1.Project_builder{
+				Id: "project-1",
+				Metadata: privatev1.Metadata_builder{
+					Name:       "test-project",
+					Tenant:     "acme",
+					Finalizers: []string{finalizers.Controller},
+				}.Build(),
+			}.Build()
+			mockLimitsClient := NewMockQuotaLimitsClient(ctrl)
+			mockThresholdsClient := NewMockQuotaThresholdsClient(ctrl)
+			reconciler := *functionObj
+			reconciler.quotaLimitsClient = mockLimitsClient
+			reconciler.quotaThresholdsClient = mockThresholdsClient
+
+			// Expect query for children (returns 0)
+			mockClient.EXPECT().
+				List(gomock.Any(), gomock.Any()).
+				Return(&privatev1.ProjectsListResponse{Size: 0}, nil)
+
+			// Expect query for memberships (returns 0)
+			mockProjectMembershipsClient.EXPECT().
+				List(gomock.Any(), gomock.Any()).
+				Return(&privatev1.ProjectMembershipsListResponse{}, nil)
+
+			// The quota rows were archived by the previous pass.
+			mockLimitsClient.EXPECT().
+				List(gomock.Any(), gomock.Any()).
+				Return(&privatev1.QuotaLimitsListResponse{}, nil)
+			mockThresholdsClient.EXPECT().
+				List(gomock.Any(), gomock.Any()).
+				Return(&privatev1.QuotaThresholdsListResponse{}, nil)
+
+			// With the quota rows gone the Keycloak group deletion runs and the
+			// finalizer is removed, so the project can be archived.
+			mockIdpClient.EXPECT().
+				GetGroupIDByPath(gomock.Any(), "acme", "/test-project").
+				Return("project-group-id", nil)
+			mockIdpClient.EXPECT().
+				DeleteGroup(gomock.Any(), "acme", "project-group-id").
+				Return(nil)
+
+			task := &task{
+				r:       &reconciler,
+				project: project,
+			}
+
+			err := task.delete(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(project.GetMetadata().GetFinalizers()).ToNot(ContainElement(finalizers.Controller))
 		})
 	})
 })

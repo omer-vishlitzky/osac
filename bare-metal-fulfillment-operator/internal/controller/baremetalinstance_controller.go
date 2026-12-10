@@ -14,6 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+// Package controller implements the controller logic
 package controller
 
 import (
@@ -21,9 +22,11 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"time"
 
 	"github.com/go-logr/logr"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -33,30 +36,31 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/recorder"
 
 	"github.com/osac-project/osac/bare-metal-fulfillment-operator/api/v1alpha1"
 	"github.com/osac-project/osac/bare-metal-fulfillment-operator/internal/inventory"
 	"github.com/osac-project/osac/bare-metal-fulfillment-operator/internal/management"
 	"github.com/osac-project/osac/bare-metal-fulfillment-operator/internal/shared"
 	opv1alpha1 "github.com/osac-project/osac/osac-operator/api/v1alpha1"
-	"github.com/osac-project/osac/osac-operator/pkg/aap"
 	"github.com/osac-project/osac/osac-operator/pkg/provisioning"
 )
 
 // BareMetalInstanceReconciler reconciles a BareMetalInstance object
 type BareMetalInstanceReconciler struct {
 	client.Client
-	// APIReader is a direct, uncached reader (mgr.GetAPIReader) used by the
-	// duplicate-job guard so it does not read the same lagging informer cache it
-	// is meant to bypass. Set in SetupWithManager.
-	APIReader                            client.Reader
-	Scheme                               *runtime.Scheme
-	InventoryClient                      inventory.Client
-	ManagementClient                     management.Client
-	ProvisioningProvider                 provisioning.ProvisioningProvider
-	NetworkingProvider                   provisioning.ProvisioningProvider
-	IPDiscoveryProvider                  provisioning.ProvisioningProvider
-	AAPClient                            *aap.Client
+	// APIReader is a direct, uncached reader (mgr.GetAPIReader) used when
+	// reconciliation needs to bypass the informer cache. Set in SetupWithManager.
+	APIReader            client.Reader
+	EventRecorder        recorder.EventRecorder
+	Scheme               *runtime.Scheme
+	InventoryClient      inventory.Client
+	ManagementClient     management.Client
+	ProvisioningProvider provisioning.ProvisioningProvider
+	// NetworkingEnabled reports whether BMF attaches hosts to tenant networks
+	// through NetworkAttachments, which it creates next to each
+	// BareMetalInstance.
+	NetworkingEnabled                    bool
 	NoFreeHostsPollIntervalDuration      time.Duration
 	TryLockFailPollIntervalDuration      time.Duration
 	ManagementRecheckIntervalDuration    time.Duration
@@ -66,6 +70,7 @@ type BareMetalInstanceReconciler struct {
 
 // +kubebuilder:rbac:groups=osac.openshift.io,resources=subnets,verbs=get;list;watch
 // +kubebuilder:rbac:groups=osac.openshift.io,resources=networkclasses,verbs=get;list;watch
+// +kubebuilder:rbac:groups=osac.openshift.io,resources=networkattachments,verbs=get;create;patch;delete
 
 func NewBareMetalInstanceReconciler(
 	client client.Client,
@@ -73,9 +78,7 @@ func NewBareMetalInstanceReconciler(
 	inventoryClient inventory.Client,
 	managementClient management.Client,
 	provisioningProvider provisioning.ProvisioningProvider,
-	networkingProvider provisioning.ProvisioningProvider,
-	ipDiscoveryProvider provisioning.ProvisioningProvider,
-	aapClient *aap.Client,
+	networkingEnabled bool,
 	noFreeHostsPollIntervalDuration time.Duration,
 	tryLockFailPollIntervalDuration time.Duration,
 	managementRecheckIntervalDuration time.Duration,
@@ -110,9 +113,7 @@ func NewBareMetalInstanceReconciler(
 		TryLockFailPollIntervalDuration:      tryLockFailPollIntervalDuration,
 		ManagementClient:                     managementClient,
 		ProvisioningProvider:                 provisioningProvider,
-		NetworkingProvider:                   networkingProvider,
-		IPDiscoveryProvider:                  ipDiscoveryProvider,
-		AAPClient:                            aapClient,
+		NetworkingEnabled:                    networkingEnabled,
 		ManagementRecheckIntervalDuration:    managementRecheckIntervalDuration,
 		ProvisionPollIntervalDuration:        provisionPollIntervalDuration,
 		HostAvailabilityPollIntervalDuration: hostAvailabilityPollIntervalDuration,
@@ -128,7 +129,7 @@ func NewBareMetalInstanceReconciler(
 // +kubebuilder:rbac:groups=osac.openshift.io,resources=networkclasses,verbs=get;list;watch
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
-// move the current state of the pool closer to the desired state.
+// move the current state of the instance closer to the desired state.
 func (r *BareMetalInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 	log.Info("BareMetalInstance reconcile start")
@@ -137,6 +138,22 @@ func (r *BareMetalInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	err := r.Get(ctx, req.NamespacedName, bareMetalInstance)
 	if err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+
+	if !bareMetalInstance.DeletionTimestamp.IsZero() {
+		// A cached deletion snapshot can predate a recorded deprovision attempt.
+		// Use current status and finalizers for the entire teardown pass.
+		latest := &v1alpha1.BareMetalInstance{}
+		if err := r.apiReaderOrClient().Get(ctx, req.NamespacedName, latest); err != nil {
+			return ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+		if latest.UID != bareMetalInstance.UID {
+			return ctrl.Result{}, nil
+		}
+		// Direct API reads leave TypeMeta empty, but the AAP provider derives
+		// deprovision template names from the Kind.
+		latest.TypeMeta = bareMetalInstance.TypeMeta
+		bareMetalInstance = latest
 	}
 
 	oldstatus := bareMetalInstance.Status.DeepCopy()
@@ -150,7 +167,7 @@ func (r *BareMetalInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Re
 
 	if !equality.Semantic.DeepEqual(bareMetalInstance.Status, *oldstatus) {
 		log.Info("Updating BareMetalInstance status")
-		if statusErr := r.updateStatusWithRetry(ctx, client.ObjectKeyFromObject(bareMetalInstance), bareMetalInstance.Status); client.IgnoreNotFound(statusErr) != nil {
+		if statusErr := r.updateStatusWithRetry(ctx, bareMetalInstance, oldstatus.ProvisioningJobs); client.IgnoreNotFound(statusErr) != nil {
 			return result, statusErr
 		}
 	}
@@ -162,6 +179,7 @@ func (r *BareMetalInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Re
 // SetupWithManager sets up the controller with the Manager.
 func (r *BareMetalInstanceReconciler) SetupWithManager(mgr ctrl.Manager, maxConcurrentReconciles int) error {
 	r.APIReader = mgr.GetAPIReader()
+	r.EventRecorder = mgr.GetEventRecorder("baremetalinstance-controller")
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.BareMetalInstance{}).
 		WithOptions(controller.Options{
@@ -171,9 +189,8 @@ func (r *BareMetalInstanceReconciler) SetupWithManager(mgr ctrl.Manager, maxConc
 		Complete(r)
 }
 
-// apiReaderOrClient returns the uncached API reader used by the duplicate-job
-// guard, falling back to the cached client when no direct reader is configured
-// (e.g. unit tests that construct the reconciler directly).
+// apiReaderOrClient returns the uncached API reader, falling back to the client
+// when no direct reader is configured (e.g. unit tests).
 func (r *BareMetalInstanceReconciler) apiReaderOrClient() client.Reader {
 	if r.APIReader != nil {
 		return r.APIReader
@@ -186,13 +203,18 @@ func (r *BareMetalInstanceReconciler) apiReaderOrClient() client.Reader {
 // its finalizer), changing the resourceVersion. A plain Status().Update would
 // fail with a conflict, causing the provisioning job to go unrecorded and a
 // duplicate to be triggered on the next reconcile.
-func (r *BareMetalInstanceReconciler) updateStatusWithRetry(ctx context.Context, key client.ObjectKey, newStatus v1alpha1.BareMetalInstanceStatus) error {
+func (r *BareMetalInstanceReconciler) updateStatusWithRetry(ctx context.Context, bmi *v1alpha1.BareMetalInstance, previousJobs []opv1alpha1.JobStatus) error {
+	key := client.ObjectKeyFromObject(bmi)
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		latest := &v1alpha1.BareMetalInstance{}
-		if err := r.Get(ctx, key, latest); err != nil {
+		if err := r.apiReaderOrClient().Get(ctx, key, latest); err != nil {
 			return err
 		}
-		status := newStatus
+		if latest.UID != bmi.UID {
+			return nil
+		}
+		status := bmi.Status
+		status.ProvisioningJobs = mergeBMIJobHistory(previousJobs, status.ProvisioningJobs, latest.Status.ProvisioningJobs)
 		if !latest.DeletionTimestamp.IsZero() {
 			// A provision reconcile may finish after Kubernetes has accepted a
 			// delete. Keep its job history so deletion can cancel or clean up the
@@ -204,10 +226,74 @@ func (r *BareMetalInstanceReconciler) updateStatusWithRetry(ctx context.Context,
 	})
 }
 
+// mergeBMIJobHistory applies the reconcile's job changes without replacing a
+// newer result or dropping an attempt that was recorded since the first read.
+func mergeBMIJobHistory(previous, desired, current []opv1alpha1.JobStatus) []opv1alpha1.JobStatus {
+	if equality.Semantic.DeepEqual(previous, current) {
+		return desired
+	}
+	appended := false
+	for _, job := range desired {
+		before := provisioning.FindJobByID(previous, job.JobID)
+		stored := provisioning.FindJobByID(current, job.JobID)
+		switch {
+		case before == nil && stored == nil:
+			current = append(current, job)
+			appended = true
+		case before != nil && stored != nil && equality.Semantic.DeepEqual(*before, *stored):
+			*stored = job
+		}
+	}
+	if appended {
+		// The other writer may have recorded a later attempt. Keep history
+		// ordered by launch time for the lifecycle's backoff calculation.
+		slices.SortStableFunc(current, func(a, b opv1alpha1.JobStatus) int {
+			return a.Timestamp.Time.Compare(b.Timestamp.Time)
+		})
+		if len(current) > provisioning.DefaultMaxJobHistory {
+			current = current[len(current)-provisioning.DefaultMaxJobHistory:]
+		}
+	}
+	return current
+}
+
 // handleUpdate assigns an inventory node to the BareMetalInstance CR and marks it as acquired.
 func (r *BareMetalInstanceReconciler) handleUpdate(ctx context.Context, bareMetalInstance *v1alpha1.BareMetalInstance) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 	log.Info("Updating BareMetalInstance")
+
+	allocated := bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionAllocated)
+	if allocated != nil && allocated.Reason == v1alpha1.HostConditionReasonSelectedPortMACUnavailable {
+		// Keep the allocated host associated with the terminal MAC failure so
+		// operators can identify the affected host. The inventory finalizer
+		// releases it if the BareMetalInstance is deleted.
+		return ctrl.Result{}, nil
+	}
+
+	if bareMetalInstance.Spec.SecureBoot != v1alpha1.SecureBootUnspecified &&
+		bareMetalInstance.Status.SecureBootRequested == nil {
+		decision, rejection := resolveSecureBoot(
+			bareMetalInstance.Spec.SecureBoot,
+			r.ManagementClient.Capabilities().SecureBoot,
+		)
+		if rejection != nil {
+			log.Error(nil, "Rejecting Secure Boot request before backend reconciliation",
+				"secureBoot", bareMetalInstance.Spec.SecureBoot,
+				"reason", rejection.Reason)
+			bareMetalInstance.Status.Phase = v1alpha1.BareMetalInstancePhaseFailed
+			bareMetalInstance.SetStatusCondition(
+				v1alpha1.HostConditionAllocated,
+				metav1.ConditionFalse,
+				rejection.Reason,
+				rejection.Message,
+			)
+			return ctrl.Result{}, nil
+		}
+
+		bareMetalInstance.Status.SecureBootRequested = decision
+		log.Info("Resolved Secure Boot provider request", "secureBootRequested", *decision)
+		return ctrl.Result{}, nil
+	}
 
 	if bareMetalInstance.Spec.TemplateID != "" && bareMetalInstance.Spec.TemplateID != shared.OsacNoopTemplate && r.ProvisioningProvider == nil {
 		log.Error(nil, "Provisioning provider not configured", "templateID", bareMetalInstance.Spec.TemplateID)
@@ -298,6 +384,8 @@ func (r *BareMetalInstanceReconciler) reconcileInventory(ctx context.Context, ba
 		}
 
 		bareMetalInstance.Spec.ExternalHostID = inventoryHost.InventoryHostID
+		// The Fabric Manager identifies the host by its inventory name.
+		bareMetalInstance.Spec.ExternalHostName = inventoryHost.Name
 		bareMetalInstance.SetStatusCondition(
 			v1alpha1.HostConditionAllocated,
 			metav1.ConditionTrue,
@@ -334,10 +422,6 @@ func (r *BareMetalInstanceReconciler) reconcileInventory(ctx context.Context, ba
 		maps.Copy(combinedLabels, bareMetalInstance.Spec.InventoryPersistentLabels)
 	}
 
-	if poolID, ok := bareMetalInstance.GetPoolID(); ok {
-		combinedLabels[shared.OsacBareMetalPoolIDLabel] = poolID
-	}
-
 	inventoryHost, err := r.InventoryClient.AssignHost(
 		ctx,
 		bareMetalInstance.Spec.ExternalHostID,
@@ -356,6 +440,40 @@ func (r *BareMetalInstanceReconciler) reconcileInventory(ctx context.Context, ba
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{}, nil
+	}
+
+	if r.NetworkingEnabled && r.networkingRequested(bareMetalInstance) {
+		attachment := primaryNetworkAttachment(bareMetalInstance)
+		if attachment == nil {
+			return ctrl.Result{}, fmt.Errorf("BareMetalInstance %s has no primary network attachment", bareMetalInstance.Name)
+		}
+		r.initNetworkAttachmentStatuses(bareMetalInstance)
+		status := networkAttachmentStatusFor(bareMetalInstance, attachment.SubnetRef)
+		if status == nil {
+			return ctrl.Result{}, fmt.Errorf("network attachment status for subnet %s was not initialized", attachment.SubnetRef)
+		}
+		if status.MACAddress == "" {
+			mac, macErr := r.selectedPortMAC(ctx, bareMetalInstance, attachment.Interface)
+			if errors.Is(macErr, errSelectedPortMACUnavailable) {
+				bareMetalInstance.Status.Phase = v1alpha1.BareMetalInstancePhaseFailed
+				bareMetalInstance.SetStatusCondition(
+					v1alpha1.HostConditionAllocated,
+					metav1.ConditionFalse,
+					v1alpha1.HostConditionReasonSelectedPortMACUnavailable,
+					macErr.Error(),
+				)
+				r.recordBMIEvent(bareMetalInstance, corev1.EventTypeWarning,
+					v1alpha1.HostConditionReasonSelectedPortMACUnavailable, macErr.Error())
+				return ctrl.Result{}, nil
+			}
+			if macErr != nil {
+				return ctrl.Result{}, macErr
+			}
+			status.MACAddress = mac
+		}
+		if inventoryHost.Name != "" {
+			bareMetalInstance.Spec.ExternalHostName = inventoryHost.Name
+		}
 	}
 
 	// The host is reserved but the inventory backend may report it as not yet
@@ -387,6 +505,28 @@ func (r *BareMetalInstanceReconciler) reconcileInventory(ctx context.Context, ba
 	return ctrl.Result{}, nil
 }
 
+func networkAttachmentStatusFor(
+	bmi *v1alpha1.BareMetalInstance, subnetRef string,
+) *v1alpha1.BareMetalNetworkAttachmentStatus {
+	for i := range bmi.Status.NetworkAttachmentStatuses {
+		if bmi.Status.NetworkAttachmentStatuses[i].SubnetRef == subnetRef {
+			return &bmi.Status.NetworkAttachmentStatuses[i]
+		}
+	}
+	return nil
+}
+
+func inventoryLabelsToRemove(bmi *v1alpha1.BareMetalInstance) []string {
+	var labels []string
+	if bmi.Spec.InventoryLabels != nil {
+		labels = make([]string, 0, len(bmi.Spec.InventoryLabels))
+		for key := range bmi.Spec.InventoryLabels {
+			labels = append(labels, key)
+		}
+	}
+	return labels
+}
+
 func (r *BareMetalInstanceReconciler) reconcileManagement(ctx context.Context, bareMetalInstance *v1alpha1.BareMetalInstance) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
@@ -402,7 +542,10 @@ func (r *BareMetalInstanceReconciler) reconcileManagement(ctx context.Context, b
 	if result, err := r.reconcileNetworkProvisionAndDiscovery(ctx, bareMetalInstance); err != nil || !result.IsZero() {
 		return result, err
 	}
-	if bareMetalInstance.Status.Phase == v1alpha1.BareMetalInstancePhaseFailed {
+	// Stop only for terminal network-provision failures. A stale Failed phase from
+	// a retryable power-status error must not block GetPowerState on the next pass.
+	if isTerminalNetworkProvisionFailure(bareMetalInstance) {
+		bareMetalInstance.Status.Phase = v1alpha1.BareMetalInstancePhaseFailed
 		return ctrl.Result{}, nil
 	}
 	// A retrying provision attempt is still in flight: power management and
@@ -602,32 +745,43 @@ func (r *BareMetalInstanceReconciler) reconcileNetworkProvisionAndDiscovery(ctx 
 		}
 	}
 
-	if len(bareMetalInstance.Spec.NetworkAttachments) == 0 {
+	if !r.NetworkingEnabled {
+		// Single disabled-mode gate for attach, handoff, and IP discovery.
+		// provisioningEnabled is fixed at install, so acquired-status preservation
+		// for a mid-life flip is out of scope.
+		setNetworkingProvisioningDisabled(bareMetalInstance)
+		return ctrl.Result{}, nil
+	}
+
+	if !r.networkingRequested(bareMetalInstance) {
 		return ctrl.Result{}, nil
 	}
 
 	// 2) Move the fabric port provisioning network -> tenant network (post-provision).
 	result, netErr := r.reconcileNetworking(ctx, bareMetalInstance)
 	if netErr != nil {
-		bareMetalInstance.Status.Phase = v1alpha1.BareMetalInstancePhaseFailed
+		// Reconcile errors are retryable; a terminal attachment failure is
+		// reported through NetworkAttachmentsReady below.
+		bareMetalInstance.Status.Phase = v1alpha1.BareMetalInstancePhaseProgressing
 		return result, netErr
 	}
 	if !result.IsZero() {
 		bareMetalInstance.Status.Phase = v1alpha1.BareMetalInstancePhaseProgressing
 		return result, nil
 	}
+	// Phase is retained status and can be stale after a retryable error. Use the
+	// current attachment condition, rather than the old phase, to detect failure.
 	netCond := bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionNetworkAttachmentsReady)
 	if netCond == nil || netCond.Status != metav1.ConditionTrue {
-		if netCond != nil && netCond.Reason == v1alpha1.HostConditionReasonTemplateFailed {
+		if netCond != nil && isFinalNetworkAttachmentFailure(netCond.Reason) {
 			bareMetalInstance.Status.Phase = v1alpha1.BareMetalInstancePhaseFailed
 			return ctrl.Result{}, nil
 		}
 		bareMetalInstance.Status.Phase = v1alpha1.BareMetalInstancePhaseProgressing
 		return ctrl.Result{RequeueAfter: r.ProvisionPollIntervalDuration}, nil
 	}
-
-	// 3) Reboot so the OS re-DHCPs on the tenant network (single default route).
-	result, rbErr := r.reconcileNetworkHandoffReboot(ctx, bareMetalInstance)
+	// 3) Power-cycle so the OS re-DHCPs on the tenant network (single default route).
+	result, rbErr := r.reconcileNetworkHandoffPowerCycle(ctx, bareMetalInstance)
 	if rbErr != nil {
 		bareMetalInstance.Status.Phase = v1alpha1.BareMetalInstancePhaseFailed
 		return result, rbErr
@@ -635,6 +789,11 @@ func (r *BareMetalInstanceReconciler) reconcileNetworkProvisionAndDiscovery(ctx 
 	if !result.IsZero() {
 		bareMetalInstance.Status.Phase = v1alpha1.BareMetalInstancePhaseProgressing
 		return result, nil
+	}
+	handoffCond := bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete)
+	if handoffCond != nil && handoffCond.Reason == v1alpha1.HostConditionReasonNetworkHandoffFailed {
+		bareMetalInstance.Status.Phase = v1alpha1.BareMetalInstancePhaseFailed
+		return ctrl.Result{}, nil
 	}
 
 	// 4) Discover the tenant-network DHCP lease (only after handoff reboot).
@@ -649,7 +808,8 @@ func (r *BareMetalInstanceReconciler) reconcileNetworkProvisionAndDiscovery(ctx 
 	}
 	ipCond := bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionIPDiscoveryComplete)
 	if ipCond == nil || ipCond.Status != metav1.ConditionTrue {
-		if ipCond != nil && ipCond.Reason == v1alpha1.HostConditionReasonTemplateFailed {
+		if ipCond != nil && (ipCond.Reason == v1alpha1.HostConditionReasonTemplateFailed ||
+			ipCond.Reason == v1alpha1.HostConditionReasonIPDiscoveryFailed) {
 			bareMetalInstance.Status.Phase = v1alpha1.BareMetalInstancePhaseFailed
 			return ctrl.Result{}, nil
 		}
@@ -658,6 +818,51 @@ func (r *BareMetalInstanceReconciler) reconcileNetworkProvisionAndDiscovery(ctx 
 	}
 	log.Info("Network handoff and IP discovery complete", "bmi", bareMetalInstance.Name)
 	return ctrl.Result{}, nil
+}
+
+func isFinalNetworkAttachmentFailure(reason string) bool {
+	return reason == v1alpha1.HostConditionReasonTemplateFailed ||
+		reason == v1alpha1.HostConditionReasonNetworkAttachmentFailed
+}
+
+// isTerminalNetworkProvisionFailure reports a durable provision/networking
+// failure that must keep the instance Failed. Power-sync failures are excluded
+// so a recovered management backend can clear a stale Failed phase.
+func isTerminalNetworkProvisionFailure(bmi *v1alpha1.BareMetalInstance) bool {
+	provision := bmi.GetStatusCondition(v1alpha1.HostConditionProvisionTemplateComplete)
+	if provision != nil && provision.Status != metav1.ConditionTrue &&
+		!v1alpha1.IsProvisionRetrying(provision) {
+		return true
+	}
+	handoff := bmi.GetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete)
+	if handoff != nil && handoff.Reason == v1alpha1.HostConditionReasonNetworkHandoffFailed {
+		return true
+	}
+	netCond := bmi.GetStatusCondition(v1alpha1.HostConditionNetworkAttachmentsReady)
+	if netCond != nil && netCond.Status != metav1.ConditionTrue &&
+		isFinalNetworkAttachmentFailure(netCond.Reason) {
+		return true
+	}
+	ipCond := bmi.GetStatusCondition(v1alpha1.HostConditionIPDiscoveryComplete)
+	if ipCond != nil && ipCond.Status != metav1.ConditionTrue &&
+		(ipCond.Reason == v1alpha1.HostConditionReasonTemplateFailed ||
+			ipCond.Reason == v1alpha1.HostConditionReasonIPDiscoveryFailed) {
+		return true
+	}
+	allocated := bmi.GetStatusCondition(v1alpha1.HostConditionAllocated)
+	if allocated != nil && allocated.Status != metav1.ConditionTrue &&
+		allocated.Reason == v1alpha1.HostConditionReasonSelectedPortMACUnavailable {
+		return true
+	}
+	return false
+}
+
+func (r *BareMetalInstanceReconciler) recordBMIEvent(
+	bmi *v1alpha1.BareMetalInstance, eventType, reason, message string,
+) {
+	if r.EventRecorder != nil {
+		r.EventRecorder.Eventf(bmi, nil, eventType, reason, "Reconcile", "%s", message)
+	}
 }
 
 func (r *BareMetalInstanceReconciler) reconcileProvisioning(ctx context.Context, bareMetalInstance *v1alpha1.BareMetalInstance) (ctrl.Result, error) {
@@ -684,6 +889,14 @@ func (r *BareMetalInstanceReconciler) reconcileProvisioning(ctx context.Context,
 		return ctrl.Result{}, fmt.Errorf("failed to compute desired config version: %w", err)
 	}
 	bareMetalInstance.Status.DesiredConfigVersion = desiredVersion
+	previousJobs := slices.Clone(bareMetalInstance.Status.ProvisioningJobs)
+	secureBootRequested := false
+	if bareMetalInstance.Status.SecureBootRequested != nil {
+		secureBootRequested = *bareMetalInstance.Status.SecureBootRequested
+	}
+	ctx = provisioning.WithAAPExtraVars(ctx, map[string]any{
+		"secure_boot_requested": secureBootRequested,
+	})
 
 	result, err := provisioning.RunProvisioningLifecycle(ctx, r.ProvisioningProvider, bareMetalInstance,
 		&provisioning.State{Jobs: &bareMetalInstance.Status.ProvisioningJobs, DesiredConfigVersion: desiredVersion},
@@ -710,7 +923,7 @@ func (r *BareMetalInstanceReconciler) reconcileProvisioning(ctx context.Context,
 			)
 		},
 		func() error {
-			return r.updateStatusWithRetry(ctx, client.ObjectKeyFromObject(bareMetalInstance), bareMetalInstance.Status)
+			return r.updateStatusWithRetry(ctx, bareMetalInstance, previousJobs)
 		},
 	)
 	if err != nil {
@@ -737,82 +950,166 @@ func (r *BareMetalInstanceReconciler) reconcileProvisioning(ctx context.Context,
 	return result, nil
 }
 
-// reconcileNetworkHandoffReboot reboots the host once after its fabric port has
-// been moved to the tenant network, so the OS re-DHCPs on the tenant network. It is
-// idempotent: it runs only until HostConditionNetworkHandoffComplete is True.
-func (r *BareMetalInstanceReconciler) reconcileNetworkHandoffReboot(
+const (
+	networkHandoffTimeout = 15 * time.Minute
+	networkRetryInterval  = 30 * time.Second
+)
+
+func networkHandoffPowerStep(reason string) (management.PowerState, string, bool) {
+	switch reason {
+	case v1alpha1.HostConditionReasonPoweringOff:
+		return management.PowerOff, v1alpha1.HostConditionReasonPoweringOff, true
+	case v1alpha1.HostConditionReasonPoweringOn:
+		return management.PowerOn, v1alpha1.HostConditionReasonPoweringOn, true
+	default:
+		return "", "", false
+	}
+}
+
+func networkHandoffPendingMessage(
+	target management.PowerState,
+	setErr error,
+	powerStatus *management.PowerStatus,
+	getErr error,
+) string {
+	if errors.Is(setErr, management.ErrTransitioning) {
+		return "Management backend reports a power transition in progress"
+	}
+	if getErr != nil {
+		return fmt.Sprintf("GetPowerState failed while waiting for %s: %v", target, getErr)
+	}
+	if powerStatus == nil {
+		return "Management backend returned no power status"
+	}
+	if powerStatus.IsTransitioning {
+		return fmt.Sprintf("Host is transitioning; waiting for %s", target)
+	}
+	if powerStatus.State != target {
+		return fmt.Sprintf("Waiting for %s; observed %s", target, powerStatus.State)
+	}
+	return fmt.Sprintf("Waiting to observe host power state %s", target)
+}
+
+func networkHandoffTimeoutDiagnostic(
+	target management.PowerState,
+	powerStatus *management.PowerStatus,
+	getErr error,
+) string {
+	diagnostic := fmt.Sprintf("handoff did not observe %s within 15 minutes", target)
+	if getErr != nil {
+		return diagnostic + fmt.Sprintf(": GetPowerState failed: %v", getErr)
+	}
+	if powerStatus == nil {
+		return diagnostic + ": management backend returned no power status"
+	}
+	return diagnostic + fmt.Sprintf(": observed %s transitioning=%t", powerStatus.State, powerStatus.IsTransitioning)
+}
+
+// reconcileNetworkHandoffPowerCycle powers the host off and back on after its
+// port moves to the tenant network. Both steps are persisted in the handoff
+// condition and complete only after a matching, non-transitioning observation.
+func (r *BareMetalInstanceReconciler) reconcileNetworkHandoffPowerCycle(
 	ctx context.Context, bmi *v1alpha1.BareMetalInstance,
 ) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
-	if r.NetworkingProvider == nil {
-		log.Info("Networking provider not configured, skipping network-handoff reboot")
-		bmi.SetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete,
-			metav1.ConditionTrue, "Skipped", "Networking provider not configured")
-		return ctrl.Result{}, nil
-	}
-
 	handoffCond := bmi.GetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete)
-
-	// Already complete — no-op
 	if handoffCond != nil && handoffCond.Status == metav1.ConditionTrue {
 		return ctrl.Result{}, nil
 	}
-
-	// Reboot already triggered (condition exists but is not True) — poll for completion
-	if handoffCond != nil {
-		completed, err := r.ManagementClient.IsRestartComplete(ctx, bmi.Spec.ExternalHostID)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		if completed {
-			// A reboot we previously triggered has finished.
-			bmi.SetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete,
-				metav1.ConditionTrue, "Succeeded", "Host rebooted onto the tenant network")
-			return ctrl.Result{}, nil
-		}
-		// Still rebooting, keep polling
-		return ctrl.Result{RequeueAfter: r.ManagementRecheckIntervalDuration}, nil
-	}
-
-	// Condition doesn't exist yet — check power state before deciding to trigger.
-	// A reboot only helps an already-running OS re-DHCP; an off host will boot fresh
-	// on the tenant network when reconcilePower next powers it on, so no reboot is needed.
-	powerStatus, err := r.ManagementClient.GetPowerState(ctx, bmi.Spec.ExternalHostID)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	if powerStatus == nil {
-		return ctrl.Result{}, fmt.Errorf("management backend returned nil power status for host %s", bmi.Spec.ExternalHostID)
-	}
-
-	if powerStatus.IsTransitioning {
-		// Power state is transitioning, requeue without triggering
-		return ctrl.Result{RequeueAfter: r.ManagementRecheckIntervalDuration}, nil
-	}
-
-	if powerStatus.State == management.PowerOff {
-		// Host is powered off — skip reboot. It will boot fresh on the tenant network
-		// when reconcilePower next powers it on (if RunStrategy=Always).
-		bmi.SetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete,
-			metav1.ConditionTrue, "SkippedPoweredOff",
-			"Host powered off; will DHCP on the tenant network at next power-on")
-		log.Info("Skipped network-handoff reboot for powered-off host", "host", bmi.Spec.ExternalHostID)
+	if handoffCond != nil && handoffCond.Reason == v1alpha1.HostConditionReasonNetworkHandoffFailed {
 		return ctrl.Result{}, nil
 	}
 
-	// Host is powered on — trigger the handoff reboot (exactly once)
-	if err := r.ManagementClient.TriggerRestart(ctx, bmi.Spec.ExternalHostID); err != nil {
-		if errors.Is(err, management.ErrTransitioning) {
+	target, stepReason, validStep := management.PowerOff, v1alpha1.HostConditionReasonPoweringOff, false
+	if handoffCond != nil && handoffCond.Status == metav1.ConditionFalse {
+		target, stepReason, validStep = networkHandoffPowerStep(handoffCond.Reason)
+	}
+	if !validStep {
+		// Persist PoweringOff and issue SetPower(Off) in this same pass.
+		bmi.SetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete,
+			metav1.ConditionFalse, v1alpha1.HostConditionReasonPoweringOff,
+			"Starting the network handoff power cycle")
+		target, stepReason = management.PowerOff, v1alpha1.HostConditionReasonPoweringOff
+		handoffCond = bmi.GetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete)
+	}
+
+	if r.ManagementClient == nil {
+		r.failNetworkHandoff(bmi, "management client is not configured")
+		return ctrl.Result{}, nil
+	}
+
+	setErr := r.ManagementClient.SetPowerState(ctx, bmi.Spec.ExternalHostID, target)
+	if setErr != nil && !errors.Is(setErr, management.ErrTransitioning) {
+		r.failNetworkHandoff(bmi, fmt.Sprintf("SetPowerState(%s) failed: %v", target, setErr))
+		return ctrl.Result{}, nil
+	}
+
+	powerStatus, getErr := r.ManagementClient.GetPowerState(ctx, bmi.Spec.ExternalHostID)
+	if getErr == nil && powerStatus != nil && !powerStatus.IsTransitioning && powerStatus.State == target {
+		if target == management.PowerOff {
+			// Off confirmed: request On now, then wait on the next pass for On.
+			onErr := r.ManagementClient.SetPowerState(ctx, bmi.Spec.ExternalHostID, management.PowerOn)
+			if onErr != nil && !errors.Is(onErr, management.ErrTransitioning) {
+				r.failNetworkHandoff(bmi, fmt.Sprintf("SetPowerState(%s) failed: %v", management.PowerOn, onErr))
+				return ctrl.Result{}, nil
+			}
+			message := "Waiting for host power-on to complete"
+			if errors.Is(onErr, management.ErrTransitioning) {
+				message = networkHandoffPendingMessage(management.PowerOn, onErr, nil, nil)
+			}
+			bmi.SetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete,
+				metav1.ConditionFalse, v1alpha1.HostConditionReasonPoweringOn, message)
 			return ctrl.Result{RequeueAfter: r.ManagementRecheckIntervalDuration}, nil
 		}
-		return ctrl.Result{}, err
+		bmi.SetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete,
+			metav1.ConditionTrue, "Succeeded", "Host power cycle onto the tenant network completed")
+		return ctrl.Result{}, nil
+	}
+
+	deadline := networkHandoffDeadline(bmi, handoffCond)
+	if !deadline.IsZero() && !time.Now().Before(deadline) {
+		r.failNetworkHandoff(bmi, networkHandoffTimeoutDiagnostic(target, powerStatus, getErr))
+		return ctrl.Result{}, nil
+	}
+
+	message := networkHandoffPendingMessage(target, setErr, powerStatus, getErr)
+	bmi.SetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete, metav1.ConditionFalse, stepReason, message)
+	log.V(1).Info("Network handoff power step is pending", "host", bmi.Spec.ExternalHostID, "target", target)
+	return ctrl.Result{RequeueAfter: r.ManagementRecheckIntervalDuration}, nil
+}
+
+func networkHandoffDeadline(bmi *v1alpha1.BareMetalInstance, handoffCond *metav1.Condition) time.Time {
+	readyCond := bmi.GetStatusCondition(v1alpha1.HostConditionNetworkAttachmentsReady)
+	if readyCond != nil && !readyCond.LastTransitionTime.IsZero() {
+		return readyCond.LastTransitionTime.Add(networkHandoffTimeout)
+	}
+	if handoffCond != nil && !handoffCond.LastTransitionTime.IsZero() {
+		return handoffCond.LastTransitionTime.Add(networkHandoffTimeout)
+	}
+	return time.Time{}
+}
+
+func (r *BareMetalInstanceReconciler) failNetworkHandoff(bmi *v1alpha1.BareMetalInstance, diagnostic string) {
+	bmi.Status.Phase = v1alpha1.BareMetalInstancePhaseFailed
+	bmi.SetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete, metav1.ConditionFalse,
+		v1alpha1.HostConditionReasonNetworkHandoffFailed, diagnostic)
+	r.recordBMIEvent(bmi, corev1.EventTypeWarning, v1alpha1.HostConditionReasonNetworkHandoffFailed, diagnostic)
+}
+
+// interruptNetworkHandoffForDeletion clears an in-flight handoff so deletion
+// only waits for the host to be off, not for a create-path power-on to finish.
+func interruptNetworkHandoffForDeletion(bmi *v1alpha1.BareMetalInstance) {
+	handoff := bmi.GetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete)
+	if handoff == nil || handoff.Status == metav1.ConditionTrue {
+		return
+	}
+	if handoff.Reason == v1alpha1.HostConditionReasonNetworkHandoffFailed {
+		return
 	}
 	bmi.SetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete,
-		metav1.ConditionFalse, v1alpha1.HostConditionReasonProgressing,
-		"Rebooting host onto the tenant network")
-	log.Info("Triggered network-handoff reboot", "host", bmi.Spec.ExternalHostID)
-	return ctrl.Result{RequeueAfter: r.ManagementRecheckIntervalDuration}, nil
+		metav1.ConditionFalse, v1alpha1.HostConditionReasonNetworkHandoffFailed,
+		"Network handoff was interrupted by deletion")
 }
 
 // reconcileNetworkOffboardShutdown powers off the host during deletion BEFORE
@@ -831,14 +1128,21 @@ func (r *BareMetalInstanceReconciler) reconcileNetworkOffboardShutdown(
 		return ctrl.Result{}, nil
 	}
 
-	powerStatus, err := r.ManagementClient.GetPowerState(ctx, bmi.Spec.ExternalHostID)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	if powerStatus == nil {
-		return ctrl.Result{}, fmt.Errorf("management backend returned nil power status for host %s", bmi.Spec.ExternalHostID)
+	interruptNetworkHandoffForDeletion(bmi)
+
+	if r.ManagementClient == nil {
+		return r.failNetworkOffboardPowerOff(ctx, bmi, errors.New("management client is not configured"))
 	}
 
+	powerStatus, err := r.ManagementClient.GetPowerState(ctx, bmi.Spec.ExternalHostID)
+	if err != nil {
+		log.Error(err, "Could not observe host power state during network offboarding", "host", bmi.Spec.ExternalHostID)
+		return r.waitForNetworkOffboardPowerState(bmi)
+	}
+	if powerStatus == nil {
+		log.Info("Management backend returned no power status during network offboarding", "host", bmi.Spec.ExternalHostID)
+		return r.waitForNetworkOffboardPowerState(bmi)
+	}
 	if powerStatus.State == management.PowerOff && !powerStatus.IsTransitioning {
 		bmi.SetStatusCondition(v1alpha1.HostConditionNetworkOffboardComplete,
 			metav1.ConditionTrue, "Succeeded",
@@ -847,23 +1151,47 @@ func (r *BareMetalInstanceReconciler) reconcileNetworkOffboardShutdown(
 		return ctrl.Result{}, nil
 	}
 
-	if powerStatus.IsTransitioning {
-		log.Info("Host transitioning, waiting for power off", "host", bmi.Spec.ExternalHostID)
-		return ctrl.Result{RequeueAfter: r.ManagementRecheckIntervalDuration}, nil
+	if powerStatus.IsTransitioning || powerStatus.State != management.PowerOn {
+		log.Info("Host power state is not yet safe for network cleanup", "host", bmi.Spec.ExternalHostID)
+		return r.waitForNetworkOffboardPowerState(bmi)
 	}
 
-	// Host is powered on — power it off
 	if err := r.ManagementClient.SetPowerState(ctx, bmi.Spec.ExternalHostID, management.PowerOff); err != nil {
 		if errors.Is(err, management.ErrTransitioning) {
-			return ctrl.Result{RequeueAfter: r.ManagementRecheckIntervalDuration}, nil
+			return r.waitForNetworkOffboardPowerState(bmi)
 		}
-		return ctrl.Result{}, err
+		return r.failNetworkOffboardPowerOff(ctx, bmi, err)
 	}
 	bmi.SetStatusCondition(v1alpha1.HostConditionNetworkOffboardComplete,
 		metav1.ConditionFalse, v1alpha1.HostConditionReasonProgressing,
 		"Powering off host before moving port to provisioning network")
 	log.Info("Triggered offboard shutdown", "host", bmi.Spec.ExternalHostID)
-	return ctrl.Result{RequeueAfter: r.ManagementRecheckIntervalDuration}, nil
+	return ctrl.Result{RequeueAfter: networkRetryInterval}, nil
+}
+
+func (r *BareMetalInstanceReconciler) waitForNetworkOffboardPowerState(
+	bmi *v1alpha1.BareMetalInstance,
+) (ctrl.Result, error) {
+	bmi.SetStatusCondition(v1alpha1.HostConditionNetworkOffboardComplete,
+		metav1.ConditionFalse, v1alpha1.HostConditionReasonProgressing,
+		"Waiting for a stable host power state before network cleanup")
+	return ctrl.Result{RequeueAfter: networkRetryInterval}, nil
+}
+
+func (r *BareMetalInstanceReconciler) failNetworkOffboardPowerOff(
+	ctx context.Context, bmi *v1alpha1.BareMetalInstance, diagnostic error,
+) (ctrl.Result, error) {
+	logf.FromContext(ctx).Error(diagnostic, "Failed to request host power off for network offboarding",
+		"host", bmi.Spec.ExternalHostID)
+	previous := bmi.GetStatusCondition(v1alpha1.HostConditionNetworkOffboardComplete)
+	if previous == nil || previous.Reason != v1alpha1.HostConditionReasonPowerOffFailed {
+		r.recordBMIEvent(bmi, corev1.EventTypeWarning, v1alpha1.HostConditionReasonPowerOffFailed,
+			"Power off failed; retrying network offboarding")
+	}
+	bmi.SetStatusCondition(v1alpha1.HostConditionNetworkOffboardComplete,
+		metav1.ConditionFalse, v1alpha1.HostConditionReasonPowerOffFailed,
+		"Power off failed; retrying network offboarding")
+	return ctrl.Result{RequeueAfter: networkRetryInterval}, nil
 }
 
 func (r *BareMetalInstanceReconciler) syncBareMetalInstanceStatus(bareMetalInstance *v1alpha1.BareMetalInstance, powerStatus *management.PowerStatus, reconcileErr error, log logr.Logger) {
@@ -931,10 +1259,17 @@ func (r *BareMetalInstanceReconciler) reconcileRestartTrigger(ctx context.Contex
 		"status", bareMetalInstance.Status.RestartTrigger,
 		"hostID", bareMetalInstance.Spec.ExternalHostID)
 
-	// If run strategy is halted, just update the status without triggering restart
-	if bareMetalInstance.Spec.RunStrategy == v1alpha1.RunStrategyHalted {
+	// If run strategy is halted, just update the status without triggering restart.
+	// status.runStrategy echoes the host's actual power state, so this also covers
+	// starting a halted instance and bumping the restart trigger in the same update:
+	// spec.runStrategy is already Always while the host is still off. A restart
+	// cannot complete before the host is powered on, so acknowledge the trigger and
+	// let reconcilePower power the host on.
+	if bareMetalInstance.Spec.RunStrategy == v1alpha1.RunStrategyHalted ||
+		bareMetalInstance.Status.RunStrategy == v1alpha1.RunStrategyHalted {
 		log.Info("RunStrategy is halted, updating restart trigger without restart",
-			"trigger", bareMetalInstance.Spec.RestartTrigger)
+			"trigger", bareMetalInstance.Spec.RestartTrigger,
+			"statusRunStrategy", bareMetalInstance.Status.RunStrategy)
 		bareMetalInstance.Status.RestartTrigger = bareMetalInstance.Spec.RestartTrigger
 		bareMetalInstance.SetStatusCondition(
 			v1alpha1.HostConditionPowerSynced,
@@ -1064,10 +1399,19 @@ func (r *BareMetalInstanceReconciler) handleDeletion(ctx context.Context, bareMe
 	var done bool
 	var err error
 
-	// Power off BEFORE moving the port back to the provisioning network — ensures tenant
-	// workloads never run on the provisioning network. Only needed when networking
-	// provisioning is enabled (port was actually moved to the tenant network).
-	if len(bareMetalInstance.Spec.NetworkAttachments) > 0 && r.ManagementClient != nil && r.NetworkingProvider != nil {
+	// Read the attachment once and share it with shutdown and cleanup. NotFound
+	// finishes network ownership so deletion can proceed. Late orphans are
+	// removed by ownerReference GC after the BMI is gone; the NetworkAttachment
+	// controller must not fabric-apply against a deleting or missing BMI.
+	observedAttachment, err := r.getNetworkAttachmentForDeletion(ctx, bareMetalInstance)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	// Power off whenever networking cleanup is still owned and a host is
+	// assigned, even if the attachment Get returned NotFound (e.g. Create
+	// timed out). That avoids releasing the host while it is still on.
+	if controllerutil.ContainsFinalizer(bareMetalInstance, BareMetalInstanceNetworkingFinalizer) &&
+		bareMetalInstance.Spec.ExternalHostID != "" {
 		result, err = r.reconcileNetworkOffboardShutdown(ctx, bareMetalInstance)
 		if err != nil {
 			return result, err
@@ -1078,8 +1422,8 @@ func (r *BareMetalInstanceReconciler) handleDeletion(ctx context.Context, bareMe
 		}
 	}
 
-	// Network attachment cleanup (port tenant → provisioning); host is off at this point
-	result, done, err = r.reconcileNetworkingDeletion(ctx, bareMetalInstance)
+	// Delete the attachment (if observed) only after an assigned host is off.
+	result, done, err = r.reconcileNetworkingDeletion(ctx, bareMetalInstance, observedAttachment)
 	if err != nil {
 		return result, err
 	}
@@ -1088,13 +1432,27 @@ func (r *BareMetalInstanceReconciler) handleDeletion(ctx context.Context, bareMe
 		return result, nil
 	}
 
+	hostID := bareMetalInstance.Spec.ExternalHostID
+	managementPending := controllerutil.ContainsFinalizer(bareMetalInstance, BareMetalInstanceManagementFinalizer)
+	inventoryPending := controllerutil.ContainsFinalizer(bareMetalInstance, BareMetalInstanceInventoryFinalizer)
+	needsDeprovision := hostID != "" && bareMetalInstance.Spec.TemplateID != "" && bareMetalInstance.Spec.TemplateID != shared.OsacNoopTemplate
+	useLifecycle := managementPending && needsDeprovision
+	anyPending := managementPending || inventoryPending
+	if anyPending && r.pollEarlierDeprovisionJobs(ctx, bareMetalInstance, useLifecycle) {
+		bareMetalInstance.Status.Phase = v1alpha1.BareMetalInstancePhaseDeleting
+		bareMetalInstance.SetStatusCondition(v1alpha1.HostConditionDeprovisionTemplateComplete, metav1.ConditionFalse,
+			v1alpha1.HostConditionReasonProgressing, deprovisionWaitMessage)
+		return ctrl.Result{RequeueAfter: r.ProvisionPollIntervalDuration}, nil
+	}
+	r.clearDeprovisionWaitCondition(bareMetalInstance, useLifecycle, anyPending)
+
 	// Management cleanup
-	if controllerutil.ContainsFinalizer(bareMetalInstance, BareMetalInstanceManagementFinalizer) {
+	if managementPending {
 		log.Info("Running management cleanup", "finalizer", BareMetalInstanceManagementFinalizer)
 
 		bareMetalInstance.Status.Phase = v1alpha1.BareMetalInstancePhaseDeleting
 
-		if bareMetalInstance.Spec.TemplateID != "" && bareMetalInstance.Spec.TemplateID != shared.OsacNoopTemplate {
+		if needsDeprovision {
 			if r.ProvisioningProvider == nil {
 				log.Error(nil, "Provisioning provider not configured", "templateID", bareMetalInstance.Spec.TemplateID)
 				bareMetalInstance.Status.Phase = v1alpha1.BareMetalInstancePhaseFailed
@@ -1117,19 +1475,18 @@ func (r *BareMetalInstanceReconciler) handleDeletion(ctx context.Context, bareMe
 		}
 
 		controllerutil.RemoveFinalizer(bareMetalInstance, BareMetalInstanceManagementFinalizer)
-		if err := r.Update(ctx, bareMetalInstance); err != nil {
+		if err := r.updateDeletionFinalizers(ctx, bareMetalInstance); err != nil {
 			return ctrl.Result{}, err
 		}
 		log.Info("Management cleanup completed")
 	}
 
 	// Inventory cleanup
-	if !controllerutil.ContainsFinalizer(bareMetalInstance, BareMetalInstanceInventoryFinalizer) {
+	if !inventoryPending {
 		log.Info("No inventory finalizer present, deletion complete")
 		return ctrl.Result{}, nil
 	}
 
-	hostID := bareMetalInstance.Spec.ExternalHostID
 	if hostID != "" {
 		log.Info("Unassigning host from inventory", "InventoryHostID", bareMetalInstance.Spec.ExternalHostID)
 
@@ -1139,19 +1496,7 @@ func (r *BareMetalInstanceReconciler) handleDeletion(ctx context.Context, bareMe
 		}
 		defer inventory.Unlock(hostID)
 
-		// Collect non-persistent inventory labels to remove
-		var labelsToRemove []string
-		if bareMetalInstance.Spec.InventoryLabels != nil {
-			labelsToRemove = make([]string, 0, len(bareMetalInstance.Spec.InventoryLabels))
-			for key := range bareMetalInstance.Spec.InventoryLabels {
-				labelsToRemove = append(labelsToRemove, key)
-			}
-		}
-		if _, ok := bareMetalInstance.GetPoolID(); ok {
-			labelsToRemove = append(labelsToRemove, shared.OsacBareMetalPoolIDLabel)
-		}
-
-		err := r.InventoryClient.UnassignHost(ctx, hostID, string(bareMetalInstance.UID), labelsToRemove)
+		err := r.InventoryClient.UnassignHost(ctx, hostID, string(bareMetalInstance.UID), inventoryLabelsToRemove(bareMetalInstance))
 		if err != nil {
 			log.Error(err, "Failed to unassign host in inventory", "InventoryHostID", hostID)
 			return ctrl.Result{}, err
@@ -1159,7 +1504,7 @@ func (r *BareMetalInstanceReconciler) handleDeletion(ctx context.Context, bareMe
 	}
 
 	if controllerutil.RemoveFinalizer(bareMetalInstance, BareMetalInstanceInventoryFinalizer) {
-		if err := r.Update(ctx, bareMetalInstance); err != nil {
+		if err := r.updateDeletionFinalizers(ctx, bareMetalInstance); err != nil {
 			log.Error(err, "Failed to remove finalizer")
 			return ctrl.Result{}, err
 		}
@@ -1167,6 +1512,78 @@ func (r *BareMetalInstanceReconciler) handleDeletion(ctx context.Context, bareMe
 
 	log.Info("Successfully un-fulfilled BareMetalInstance")
 	return ctrl.Result{}, nil
+}
+
+// updateDeletionFinalizers preserves the job result for the status write in
+// Reconcile. Updating finalizers returns the API server's stored status.
+func (r *BareMetalInstanceReconciler) updateDeletionFinalizers(ctx context.Context, bmi *v1alpha1.BareMetalInstance) error {
+	status := bmi.Status.DeepCopy()
+	err := r.Update(ctx, bmi)
+	bmi.Status = *status
+	return err
+}
+
+// deprovisionWaitMessage is the condition message the earlier-attempt gate
+// reports while it holds; clearDeprovisionWaitCondition replaces exactly this
+// message and nothing else.
+const deprovisionWaitMessage = "Waiting for recorded deprovision jobs to finish"
+
+// clearDeprovisionWaitCondition replaces the gate's waiting condition when no
+// lifecycle run will update it, so a stalled cleanup does not keep reporting a
+// wait. A confirmed teardown completion is preserved.
+func (r *BareMetalInstanceReconciler) clearDeprovisionWaitCondition(bmi *v1alpha1.BareMetalInstance, useLifecycle, finalizerPending bool) {
+	if useLifecycle || !finalizerPending ||
+		provisioning.FindLatestJobByType(bmi.Status.ProvisioningJobs, opv1alpha1.JobTypeDeprovision) == nil {
+		return
+	}
+	if cond := bmi.GetStatusCondition(v1alpha1.HostConditionDeprovisionTemplateComplete); cond == nil || cond.Message != deprovisionWaitMessage {
+		return
+	}
+	bmi.SetStatusCondition(v1alpha1.HostConditionDeprovisionTemplateComplete, metav1.ConditionFalse,
+		v1alpha1.HostConditionReasonProgressing, "Recorded deprovision jobs finished")
+}
+
+// pollEarlierDeprovisionJobs waits for recorded attempts that the lifecycle
+// would otherwise overlook. If teardown skips the lifecycle, check all attempts
+// before allowing inventory release.
+func (r *BareMetalInstanceReconciler) pollEarlierDeprovisionJobs(ctx context.Context, bmi *v1alpha1.BareMetalInstance, useLifecycle bool) bool {
+	jobs := bmi.Status.ProvisioningJobs
+	var lifecycleJobID string
+	if useLifecycle {
+		if latest := provisioning.FindLatestJobByType(jobs, opv1alpha1.JobTypeDeprovision); latest != nil {
+			lifecycleJobID = latest.JobID
+		}
+	}
+	waiting := false
+	pollJob := func(job *opv1alpha1.JobStatus) {
+		status, err := r.ProvisioningProvider.GetDeprovisionStatus(ctx, bmi, job.JobID)
+		if err != nil {
+			logf.FromContext(ctx).Error(err, "Failed to poll recorded deprovision job", "jobID", job.JobID)
+			return
+		}
+		job.State = status.State
+		job.Message = status.MessageWithDetails()
+	}
+	for i := range jobs {
+		job := &jobs[i]
+		if job.Type != opv1alpha1.JobTypeDeprovision || job.Target != "" || job.JobID == "" ||
+			job.JobID == lifecycleJobID || job.State.IsTerminal() {
+			continue
+		}
+		if r.ProvisioningProvider == nil {
+			return true
+		}
+		pollJob(job)
+		waiting = waiting || !job.State.IsTerminal()
+	}
+	if waiting && lifecycleJobID != "" {
+		// AAP purges terminal jobs. While the gate holds, observe the lifecycle
+		// job too so its result is recorded before the lifecycle polls it.
+		if job := provisioning.FindJobByID(jobs, lifecycleJobID); job != nil && !job.State.IsTerminal() {
+			pollJob(job)
+		}
+	}
+	return waiting
 }
 
 func (r *BareMetalInstanceReconciler) reconcileDeprovisioning(ctx context.Context, bareMetalInstance *v1alpha1.BareMetalInstance) (ctrl.Result, bool, error) {

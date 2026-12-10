@@ -10,6 +10,7 @@ import socket
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 INSTALLER = Path(__file__).resolve().parents[1]
@@ -59,17 +60,47 @@ class KindRuntimeTests(unittest.TestCase):
             "MOCK_PID_UPDATE_FAILURE": "0",
             "MOCK_PID_UPDATE_NOOP": "0",
             "MOCK_PID_VERIFY_FAILURE": "0",
+            "MOCK_SYSCTL_FAILURE": "0",
+            "MOCK_SYSCTL_NOOP": "0",
+            "MOCK_SYSCTL_ERROR": "sysctl: setting key: Read-only file system",
+            "MOCK_DOCKER_CONTEXT": "default",
+            "MOCK_CONTEXT_FAILURE": "0",
+            "MOCK_SUDO_ERROR": "sudo: a password is required",
+            "MOCK_PODMAN_REMOTE": "false",
+            "MOCK_PODMAN_URI": "unix:///run/podman/podman.sock",
+            "MOCK_PODMAN_METADATA_FAILURE": "0",
             "GOTOOLCHAIN": "local",
         }
-        for name in ("CONTAINER_HOST", "CONTAINER_CONNECTION", "MOCK_AS_ROOT", "PROFILE"):
+        for name in (
+            "CONTAINER_HOST", "CONTAINER_CONNECTION", "DOCKER_HOST", "DOCKER_CONTEXT",
+            "MOCK_AS_ROOT", "PROFILE",
+        ):
             self.env.pop(name, None)
         self.write_command("uname", 'if [[ "${1:-}" == -m ]]; then echo x86_64; else echo "$MOCK_OS"; fi')
         self.write_command("id", 'echo "$MOCK_UID"')
+        self.write_command("sysctl", """
+printf 'sysctl %s\\n' "$*" >> "$MOCK_LOG"
+echo 'sysctl stdout must stay suppressed'
+if [[ "$MOCK_SYSCTL_FAILURE" != 0 ]]; then
+  echo "$MOCK_SYSCTL_ERROR" >&2
+  exit 1
+fi
+[[ "${1:-}" == -w && "${2:-}" == fs.inotify.max_user_instances=512 ]] || exit 1
+[[ -n "${_INOTIFY_INSTANCES_FILE:-}" ]] || exit 1
+if [[ "$MOCK_SYSCTL_NOOP" == 0 ]]; then
+  echo 512 > "$_INOTIFY_INSTANCES_FILE"
+fi
+""")
         self.write_command("go", 'echo /tmp/osac-test-go')
         self.write_command("helm", 'echo v3.0.0')
         self.write_command("jq", 'exit 0')
         self.write_command("kubectl", """
 printf 'kubectl %s\n' "$*" >> "$MOCK_LOG"
+if [[ "$*" == 'config view --raw' ]]; then
+  first="${KUBECONFIG%%:*}"
+  cat "$first"
+  exit 0
+fi
 if [[ "$*" == *'get --raw=/readyz' ]]; then
   attempt=0
   if [[ -f "$MOCK_READY_COUNT" ]]; then attempt=$(cat "$MOCK_READY_COUNT"); fi
@@ -84,7 +115,10 @@ exit 1
 printf 'sudo %s\n' "$*" >> "$MOCK_LOG"
 if [[ "${1:-}" == -n ]]; then
   shift
-  if [[ ! -f "$MOCK_CACHE" && "$MOCK_NOPASSWD" != 1 ]]; then exit 1; fi
+  if [[ ! -f "$MOCK_CACHE" && "$MOCK_NOPASSWD" != 1 ]]; then
+    echo "$MOCK_SUDO_ERROR" >&2
+    exit 1
+  fi
 elif [[ ! -f "$MOCK_CACHE" && "$MOCK_NOPASSWD" != 1 ]]; then
   echo 'sudo prompt' >> "$MOCK_LOG"
   if [[ "$MOCK_AUTH_DENIED" == 1 ]]; then
@@ -104,7 +138,19 @@ elif [[ "${MOCK_AS_ROOT:-0}" == 1 || "$MOCK_UID" == 0 ]]; then
   mode=root
 fi
 printf 'podman %s %s\n' "$mode" "$*" >> "$MOCK_LOG"
-if [[ "${1:-}" == inspect && "${3:-}" == '{{.HostConfig.PidsLimit}}' ]]; then
+if [[ "$*" == 'info --format {{.Host.ServiceIsRemote}}' ]]; then
+  if [[ "$MOCK_PODMAN_METADATA_FAILURE" == 1 ]]; then
+    echo 'sentinel-private-metadata' >&2
+    exit 1
+  fi
+  echo "$MOCK_PODMAN_REMOTE"
+elif [[ "$*" == 'system connection list --format {{range .}}{{if .Default}}{{.URI}}{{end}}{{end}}' ]]; then
+  if [[ "$MOCK_PODMAN_METADATA_FAILURE" == 2 ]]; then
+    echo 'sentinel-private-connection' >&2
+    exit 1
+  fi
+  echo "$MOCK_PODMAN_URI"
+elif [[ "${1:-}" == inspect && "${3:-}" == '{{.HostConfig.PidsLimit}}' ]]; then
   [[ "$MOCK_PID_INSPECT_FAILURE" == 0 ]] || exit 1
   if [[ -f "$MOCK_PID_DIR/$4.pids" ]]; then
     [[ "$MOCK_PID_VERIFY_FAILURE" == 0 ]] || exit 1
@@ -134,9 +180,11 @@ fi
 printf 'kind %s %s\n' "${MOCK_AS_ROOT:-0}" "$*" >> "$MOCK_LOG"
 printf 'kind context provider=%s host=%s connection=%s\n' "${KIND_EXPERIMENTAL_PROVIDER:-unset}" "${CONTAINER_HOST:-unset}" "${CONTAINER_CONNECTION:-unset}" >> "$MOCK_LOG"
 cluster_name=kind
+kubeconfig=
 previous=
 for argument in "$@"; do
   if [[ "$previous" == --name ]]; then cluster_name="$argument"; fi
+  if [[ "$previous" == --kubeconfig ]]; then kubeconfig="$argument"; fi
   previous="$argument"
 done
 if [[ "${MOCK_PROVIDER_STATE:-0}" == 1 ]]; then
@@ -165,7 +213,17 @@ if [[ "$1 $2" == 'get nodes' ]]; then
     printf '%s\n' "$MOCK_KIND_NODES"
   fi
 elif [[ "${1:-}" == create ]]; then
+  if [[ "${MOCK_KIND_CREATE_FAILURE:-0}" == 1 ]]; then
+    # Kind may rewrite or remove the selected export during failed-create cleanup.
+    rm -f -- "$kubeconfig"
+    echo 'Kind create failed' >&2
+    exit 1
+  fi
   printf '%s\n' "$cluster_name" > "$MOCK_KIND_CREATED"
+  output="${kubeconfig:-${MOCK_KIND_AMBIENT_CONFIG:-}}"
+  if [[ "$output" == "$MOCK_PID_DIR/"* ]]; then printf 'stub kubeconfig\n' > "$output"; fi
+elif [[ "$1 $2" == 'export kubeconfig' ]]; then
+  if [[ "$kubeconfig" == "$MOCK_PID_DIR/"* ]]; then printf 'stub kubeconfig\n' > "$kubeconfig"; fi
 elif [[ "$1 $2" == 'get kubeconfig' ]]; then
   echo 'stub kubeconfig'
 elif [[ "$1 $2" == 'delete cluster' && "$MOCK_KIND_DELETE_FAILURE" == 1 ]]; then
@@ -176,7 +234,13 @@ fi
 """)
         self.write_command("docker", """
 printf 'docker %s\n' "$*" >> "$MOCK_LOG"
-if [[ "${1:-}" == info && "$MOCK_DOCKER_INFO_FAILURE" == 1 ]]; then
+if [[ "$*" == 'context show' ]]; then
+  if [[ "$MOCK_CONTEXT_FAILURE" == 1 ]]; then
+    echo 'sentinel-private-context diagnostic' >&2
+    exit 1
+  fi
+  if [[ -n "${DOCKER_HOST:-}" ]]; then echo default; else echo "$MOCK_DOCKER_CONTEXT"; fi
+elif [[ "${1:-}" == info && "$MOCK_DOCKER_INFO_FAILURE" == 1 ]]; then
   echo 'installation preflight must not run while loading an image' >&2
   exit 1
 elif [[ "${1:-}" == save ]]; then
@@ -465,6 +529,55 @@ esac
                 self.assertIn("osac-dev/topolvm-lvmd:0.41.1-container-v2", self.storage_run_arguments())
                 self.assertIn("b 252:* rwm", self.storage_run_arguments())
 
+    def test_reusing_storage_reactivates_only_the_verified_volume_group(self):
+        self.configure_storage_stubs()
+        self.assert_success(self.run_shell("prepare_topolvm_storage"))
+        runtime_dir = self.directory / "runtime"
+        runtime_dir.mkdir()
+        disk = runtime_dir / "backing.img"
+        disk.write_text("existing disk contents")
+        setup_script = self.storage_run_arguments()[-1].replace(
+            "/runtime", shlex.quote(str(runtime_dir)),
+        )
+        activated = self.directory / "activated"
+        self.env["MOCK_ACTIVATED"] = str(activated)
+        self.env["TOPOLVM_BACKING_SIZE"] = "1G"
+        self.write_command("awk", 'exec /usr/bin/awk "$@"')
+        self.write_command("numfmt", "echo 1073741824")
+        self.write_command("stat", "echo 1073741824")
+        self.write_command("losetup", '[[ "$1" == -j ]]; echo "/dev/loop0: backing.img"')
+        self.write_command("vgs", "exit 0")
+        self.write_command("pvs", 'echo "$MOCK_STORAGE_PV"')
+        self.write_command("vgchange", '''
+[[ "$*" == '--activate y vg1' ]]
+if [[ "$MOCK_ACTIVATION_FAILURE" == 1 ]]; then
+  echo 'activation failed' >&2
+  exit 1
+fi
+touch "$MOCK_ACTIVATED"
+''')
+        for command in ("pvcreate", "vgcreate", "truncate"):
+            self.write_command(command, "exit 99")
+
+        for pv, failure in (("/dev/loop0", "0"), ("/dev/loop1", "0"), ("/dev/loop0", "1")):
+            with self.subTest(pv=pv, activation_failure=failure):
+                activated.unlink(missing_ok=True)
+                self.env["MOCK_STORAGE_PV"] = pv
+                self.env["MOCK_ACTIVATION_FAILURE"] = failure
+                result = subprocess.run(
+                    ["/bin/bash", "-euo", "pipefail", "-c", setup_script],
+                    env=self.env, text=True, capture_output=True, timeout=15,
+                )
+                if pv == "/dev/loop0" and failure == "0":
+                    self.assert_success(result)
+                    self.assertTrue(activated.exists())
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(activated.exists())
+                    expected_error = "activation failed" if failure == "1" else "not the dev-full backing device"
+                    self.assertIn(expected_error, result.stderr)
+                self.assertEqual(disk.read_text(), "existing disk contents")
+
     def run_create_cluster(self):
         kubeconfig = self.directory / "cluster.kubeconfig"
         return self.run_shell(f'''
@@ -476,23 +589,117 @@ check_topolvm_cluster_mounts() {{
 create_cluster osac-dev config.yaml {shlex.quote(str(kubeconfig))}
 ''')
 
-    def run_direct_infra(self, cluster_name=None):
-        self.write_command("helm", '''
-if [[ "${1:-}" == version ]]; then echo v3.0.0; else printf 'helm %s\\n' "$*" >> "$MOCK_LOG"; fi
+    def test_direct_infra_rebuilds_osac_dependencies(self):
+        """Check direct infra setup rebuilds OSAC's deps and keeps infra's."""
+        sandbox = self.directory / "installer"
+        shutil.copytree(INSTALLER, sandbox)
+        sentinels = {chart: sandbox / "charts" / chart / "charts/preservation-sentinel"
+                     for chart in ("osac", "osac-infra")}
+        for sentinel in sentinels.values():
+            sentinel.parent.mkdir(parents=True, exist_ok=True)
+            sentinel.write_text("preserve vendored dependencies\n")
+        with patch.dict(globals(), INSTALLER=sandbox):
+            result = self.run_direct_infra(skip_deps=False)
+        self.assert_success(result)
+        self.assertFalse(
+            sentinels["osac"].is_file(),
+            "helm-osac-deps must rebuild charts/osac's dependencies")
+        self.assertTrue(
+            sentinels["osac-infra"].is_file(),
+            "helm-infra-deps must keep the vendored osac-infra archives")
+        self.assertIn("dependency build", self.log.read_text())
+
+    def run_direct_infra(self, cluster_name=None, skip_deps=True, *, make_args=("install-infra",)):
+        """Run an installer goal with mocked Helm and kubectl."""
+        self.write_command("helm", r'''
+if [[ "$1" == version ]]; then echo v3.0.0; exit 0; fi
+printf 'helm %s\n' "$*" >> "$MOCK_LOG"
+if [[ "$1" == pull ]]; then
+  archive="${!#}/trust-manager-v0.22.0.tgz"
+  [[ ! -e "$archive" ]] || exit 1
+  if (( $(grep -c '^helm pull ' "$MOCK_LOG") <= ${MOCK_TRUST_PULL_FAILURES:-0} )); then
+    echo 'partial chart' > "$archive"
+    echo 'GET https://registry.example.test/blob?private-query-canary: remote error: tls: internal error' >&2
+    exit 1
+  fi
+  echo 'chart' > "$archive"
+elif [[ "$1 $2 $3" == 'upgrade --install trust-manager' ]]; then
+  [[ $(cat "$4") == chart ]] || exit 1
+  exit "${MOCK_TRUST_INSTALL_STATUS:-0}"
+fi
 ''')
         self.write_command("kubectl", 'printf "kubectl %s\\n" "$*" >> "$MOCK_LOG"')
+        args = ["/usr/bin/make", "--no-print-directory", "-C", str(INSTALLER)]
+        if skip_deps:
+            args += ["-o", "helm-osac-deps", "-o", "helm-infra-deps"]
         return subprocess.run(
-            ["/usr/bin/make", "--no-print-directory", "-C", str(INSTALLER), "-o", "helm-infra-deps",
-             "install-infra", "PLATFORM=kind", "PROFILE=dev", "NS=osac",
-             f"KIND_CLUSTER_NAME={cluster_name or self.cluster_name}",
-             f"KIND_KUBECONFIG={self.directory / 'cluster.kubeconfig'}"],
+            args + [
+                *make_args, "PLATFORM=kind", "PROFILE=dev", "NS=osac",
+                f"KIND_CLUSTER_NAME={cluster_name or self.cluster_name}",
+                f"KIND_KUBECONFIG={self.directory / 'cluster.kubeconfig'}"],
             env=self.env, text=True, capture_output=True, timeout=15,
         )
+
+    def test_kind_install_requires_python_before_cluster_changes(self):
+        for command in ("bash", "env", "awk", "sed", "basename", "dirname",
+                        "grep", "mktemp", "rm", "date", "cat"):
+            (self.bin / command).symlink_to(shutil.which(command))
+        self.env.update(PATH=str(self.bin), KIND_EXPERIMENTAL_PROVIDER="docker", MOCK_KIND_NODES="")
+        for make_args in (("install-infra",), ("install",), ("-j4", "install")):
+            with self.subTest(make_args=make_args):
+                self.log.unlink(missing_ok=True)
+                result = self.run_direct_infra(make_args=make_args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("python3 is required to install Kind infrastructure", result.stderr)
+                install_commands = ("kind ", "kubectl ", "helm upgrade ", "helm pull ")
+                self.assertFalse(any(cmd.startswith(install_commands) for cmd in self.commands()), self.commands())
+
+    def test_trust_manager_pull_retries_before_install(self):
+        for pull_failures, install_status, expected_pulls in ((1, 0, 2), (3, 0, 3), (0, 1, 1)):
+            with self.subTest(pull_failures=pull_failures, install_status=install_status):
+                self.log.unlink(missing_ok=True)
+                self.env.update(MOCK_TRUST_PULL_FAILURES=str(pull_failures),
+                                MOCK_TRUST_INSTALL_STATUS=str(install_status))
+                result = self.run_direct_infra()
+                commands = self.commands()
+                pulls = [cmd for cmd in commands if cmd.startswith("helm pull ")]
+                self.assertEqual(len(pulls), expected_pulls)
+                destination = Path(pulls[0].split(" --destination ")[1])
+                self.assertEqual(pulls, [
+                    "helm pull oci://quay.io/jetstack/charts/trust-manager "
+                    f"--version v0.22.0 --destination {destination}",
+                ] * expected_pulls)
+                self.assertEqual(commands.count("sleep 2"), expected_pulls - 1)
+                self.assertFalse(destination.exists())
+                self.assertNotIn("private-query-canary", result.stdout + result.stderr)
+                if pull_failures:
+                    self.assertIn("TLS error", result.stderr)
+
+                installs = [cmd for cmd in commands if cmd.startswith("helm upgrade --install trust-manager ")]
+                if pull_failures == 3:
+                    self.assertEqual(installs, [])
+                    self.assertIn("could not retrieve the trust-manager v0.22.0 chart after 3 attempts", result.stderr)
+                else:
+                    self.assertEqual(installs, [
+                        f"helm upgrade --install trust-manager {destination}/trust-manager-v0.22.0.tgz "
+                        "--namespace cert-manager --set defaultPackage.enabled=false "
+                        f"--kubeconfig {self.directory / 'cluster.kubeconfig'} "
+                        f"--kube-context kind-{self.cluster_name} --wait --timeout 5m",
+                    ])
+                if pull_failures == 3 or install_status:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(any(cmd.startswith("helm upgrade --install envoy-gateway ") for cmd in commands))
+                else:
+                    self.assert_success(result)
 
     def test_direct_podman_create_and_reuse_raise_and_verify_pid_limits(self):
         self.assert_direct_podman_create_and_reuse()
 
     def assert_direct_podman_create_and_reuse(self):
+        output = self.directory / "cluster.kubeconfig"
+        ambient = self.directory / "existing client config"
+        ambient.write_text("unrelated context\n")
+        self.env.update(KUBECONFIG=f"{output}:{ambient}", MOCK_KIND_AMBIENT_CONFIG=str(ambient))
         for existing in ("", f"{self.cluster_name}-control-plane\n{self.cluster_name}-worker"):
             with self.subTest(existing=bool(existing)):
                 self.log.unlink(missing_ok=True)
@@ -505,8 +712,16 @@ if [[ "${1:-}" == version ]]; then echo v3.0.0; else printf 'helm %s\\n' "$*" >>
                 self.assert_success(self.run_direct_infra())
                 commands = self.commands()
                 self.assertEqual(any(cmd.startswith("kind 0 create cluster") for cmd in commands), not bool(existing))
+                exports = [cmd for cmd in commands if cmd.startswith("kind 0 export kubeconfig")]
+                self.assertEqual(exports, [f"kind 0 export kubeconfig --name {self.cluster_name} --kubeconfig {output}"])
                 if not existing:
-                    self.assertTrue(any(cmd.startswith(f"kind 0 create cluster --name {self.cluster_name} ") for cmd in commands))
+                    creation = next(cmd for cmd in commands if cmd.startswith("kind 0 create cluster"))
+                    self.assertIn(f"--name {self.cluster_name} ", creation)
+                    config = Path(creation.split("--kubeconfig ")[1])
+                    self.assertNotEqual(config, output)
+                    self.assertFalse(config.parent.exists())
+                self.assertEqual(output.read_text(), "stub kubeconfig\n")
+                self.assertEqual(ambient.read_text(), "unrelated context\n")
                 nodes = existing.splitlines() or [f"{self.cluster_name}-control-plane"]
                 for node in nodes:
                     inspect = f"podman user inspect --format {{{{.HostConfig.PidsLimit}}}} {node}"
@@ -516,7 +731,14 @@ if [[ "${1:-}" == version ]]; then echo v3.0.0; else printf 'helm %s\\n' "$*" >>
                     self.assertGreater(len(commands) - 1 - commands[::-1].index(inspect), commands.index(update))
                 self.assertIn("kind context provider=podman host=unset connection=test-connection", commands)
                 self.assertFalse(any(cmd.startswith("sudo ") or "podman user info" in cmd for cmd in commands))
-                self.assertTrue(any(cmd.startswith("helm upgrade") for cmd in commands))
+                helm = [cmd for cmd in commands if cmd.startswith("helm upgrade")]
+                kubectl = [cmd for cmd in commands if cmd.startswith("kubectl ")]
+                self.assertTrue(helm)
+                self.assertTrue(kubectl)
+                for command in helm:
+                    self.assertIn(f"--kubeconfig {output} --kube-context kind-{self.cluster_name}", command)
+                for command in kubectl:
+                    self.assertIn(f"--kubeconfig {output} --context kind-{self.cluster_name}", command)
 
     def test_direct_nondefault_cluster_create_and_reuse(self):
         self.cluster_name = "review-cluster"
@@ -593,7 +815,8 @@ if [[ "${1:-}" == version ]]; then echo v3.0.0; else printf 'helm %s\\n' "$*" >>
                 if provider == "unset":
                     self.env.pop("KIND_EXPERIMENTAL_PROVIDER")
                     (self.bin / "podman").unlink()
-                    for command in ("bash", "env", "awk", "sed", "basename", "dirname", "grep", "mktemp", "rm"):
+                    for command in ("bash", "env", "awk", "sed", "basename", "dirname",
+                                    "grep", "mktemp", "rm", "python3", "cat"):
                         (self.bin / command).symlink_to(shutil.which(command))
                     self.env["PATH"] = str(self.bin)
                 else:
@@ -610,9 +833,10 @@ if [[ "${1:-}" == version ]]; then echo v3.0.0; else printf 'helm %s\\n' "$*" >>
                 self.env["KIND_EXPERIMENTAL_PROVIDER"] = provider
                 self.env["MOCK_KIND_NODES_FAILURE"] = "1"
                 self.assert_success(self.run_direct_infra())
-                self.assertTrue(any(cmd.startswith("kind 0 create cluster ") for cmd in self.commands()))
-                self.assertIn("kind 0 export kubeconfig --name osac-dev --kubeconfig "
-                              + str(self.directory / "cluster.kubeconfig"), self.commands())
+                creation = next(cmd for cmd in self.commands() if cmd.startswith("kind 0 create cluster "))
+                self.assertIn("--kubeconfig ", creation)
+                self.assertIn(f"kind 0 export kubeconfig --name {self.cluster_name} "
+                              f"--kubeconfig {self.directory / 'cluster.kubeconfig'}", self.commands())
                 self.assertTrue(any(cmd.startswith("helm upgrade") for cmd in self.commands()))
                 self.assertFalse(any(cmd.startswith(("podman ", "docker ", "sudo ")) for cmd in self.commands()))
 
@@ -624,8 +848,13 @@ if [[ "${1:-}" == version ]]; then echo v3.0.0; else printf 'helm %s\\n' "$*" >>
                 self.assert_success(self.run_direct_infra())
                 self.assertFalse(any(" update " in cmd for cmd in self.commands()))
 
-    def test_direct_pid_errors_stop_before_helm(self):
-        cases = (("MOCK_KIND_NODES_FAILURE", "1", "Could not list Podman Kind nodes"),
+    def test_direct_cluster_errors_stop_before_helm(self) -> None:
+        """Keep the selected kubeconfig intact on creation or PID errors."""
+        output = self.directory / "cluster.kubeconfig"
+        output.write_text("existing context\n")
+        self.env["MOCK_KIND_NODES"] = ""
+        cases = (("MOCK_KIND_CREATE_FAILURE", "1", "Kind create failed"),
+                 ("MOCK_KIND_NODES_FAILURE", "1", "Could not list Podman Kind nodes"),
                  ("MOCK_PID_INSPECT_FAILURE", "1", "inspect"),
                  ("MOCK_PID_LIMIT", "invalid", "inspect"),
                  ("MOCK_PID_UPDATE_FAILURE", "1", "raise"),
@@ -634,11 +863,13 @@ if [[ "${1:-}" == version ]]; then echo v3.0.0; else printf 'helm %s\\n' "$*" >>
         for setting, value, diagnostic in cases:
             with self.subTest(setting=setting):
                 self.log.unlink(missing_ok=True)
+                (self.directory / "kind-created").unlink(missing_ok=True)
                 self.env["MOCK_PID_LIMIT"] = "2048"
                 self.env[setting] = value
                 result = self.run_direct_infra()
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(diagnostic, result.stderr)
+                self.assertEqual(output.read_text(), "existing context\n")
                 self.assertFalse(any(cmd.startswith("helm upgrade") for cmd in self.commands()))
                 self.env[setting] = "0"
                 for state in self.directory.glob("*.pids"):
@@ -723,7 +954,7 @@ create_cluster osac-dev config.yaml {shlex.quote(str(self.directory / 'cluster.k
                     storage = commands.index("topolvm prepare")
                     start = commands.index(f"{runtime} start osac-dev-control-plane")
                     export = commands.index(f"kind {kind_user} get kubeconfig --name osac-dev")
-                    ready = next(i for i, cmd in enumerate(commands) if cmd.startswith("kubectl "))
+                    ready = next(i for i, cmd in enumerate(commands) if "get --raw=/readyz" in cmd)
                     self.assertLess(storage, start)
                     self.assertLess(start, export)
                     self.assertLess(export, ready)
@@ -734,6 +965,57 @@ create_cluster osac-dev config.yaml {shlex.quote(str(self.directory / 'cluster.k
                     self.assertEqual(kubeconfig.read_text(), "stub kubeconfig\n")
                     self.assertEqual(kubeconfig.stat().st_mode & 0o777, 0o600)
                     self.assertIn(f"--kubeconfig {kubeconfig} --namespace osac", commands[ready])
+
+    def test_wrapper_merges_kubeconfig_as_user_and_preserves_it_on_failure(self) -> None:
+        """Delegate a new-first merge, then replace atomically with user-owned mode 600."""
+        target = self.directory / "configs with spaces" / "cluster config"
+        target.parent.mkdir()
+        original = "unrelated context and previous Kind credentials\n"
+        merged = "new Kind credentials and unrelated context\n"
+        self.env.update(KIND_PROFILE="dev")
+        self.write_command("kubectl", '''
+printf 'kubectl %s\\n' "$*" >> "$MOCK_LOG"
+[[ "$*" == 'config view --raw' ]]
+IFS=: read -r new old <<< "$KUBECONFIG"
+[[ "$old" == "$MOCK_SOURCE" ]]
+[[ "${new%/*}" == "$MOCK_TARGET_DIR" ]]
+[[ "$(cat "$new")" == 'stub kubeconfig' ]]
+[[ "$(cat "$old")" == 'unrelated context and previous Kind credentials' ]]
+[[ "${MOCK_AS_ROOT:-0}" == 0 ]]
+if [[ "$MOCK_MERGE_RESULT" == empty ]]; then exit 0; fi
+printf 'new Kind credentials and unrelated context\\n'
+[[ "$MOCK_MERGE_RESULT" == success ]]
+''')
+        link = self.directory / "kubeconfig link"
+        for link_target in (None, str(target), os.path.relpath(target, self.directory)):
+            link.unlink(missing_ok=True)
+            if link_target is not None:
+                link.symlink_to(link_target)
+            configured = link if link_target is not None else target
+            self.env.update(MOCK_SOURCE=str(configured), MOCK_TARGET_DIR=str(target.parent))
+            for operating_system in ("Linux", "Darwin"):
+                for outcome in ("success", "failure", "empty"):
+                    with self.subTest(os=operating_system, outcome=outcome):
+                        target.write_text(original)
+                        target.chmod(0o640)
+                        self.env.update(MOCK_OS=operating_system, MOCK_MERGE_RESULT=outcome)
+                        result = self.run_shell(
+                            f'create_cluster osac-dev "Kind config.yaml" {shlex.quote(str(configured))}'
+                        )
+                        if outcome == "success":
+                            self.assert_success(result)
+                            self.assertEqual(target.read_text(), merged)
+                            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+                        else:
+                            self.assertNotEqual(result.returncode, 0)
+                            self.assertIn("Could not merge Kind kubeconfig", result.stderr)
+                            self.assertEqual(target.read_text(), original)
+                            self.assertEqual(target.stat().st_mode & 0o777, 0o640)
+                        if link_target is not None:
+                            self.assertTrue(link.is_symlink())
+                            self.assertEqual(os.readlink(link), link_target)
+                        self.assertEqual(target.stat().st_uid, os.getuid())
+                        self.assertEqual(list(target.parent.glob(target.name + ".tmp.*")), [])
 
     def test_reuse_keeps_kubeconfig_when_node_inspection_or_start_fails(self):
         kubeconfig = self.directory / "cluster.kubeconfig"
@@ -792,22 +1074,28 @@ create_cluster osac-dev config.yaml {shlex.quote(str(self.directory / 'cluster.k
         self.assertEqual(sum(cmd.startswith("kubectl ") for cmd in self.commands()), 30)
 
     def test_create_resets_credentials_only_after_confirming_cluster_absence(self):
-        self.env["MOCK_KIND_NODES"] = ""
+        ambient = self.directory / "existing client config"
+        ambient.write_text("unrelated context\n")
+        output = self.directory / "cluster.kubeconfig"
+        self.env.update(MOCK_KIND_NODES="", KUBECONFIG=f"{output}:{ambient}",
+                        MOCK_KIND_AMBIENT_CONFIG=str(ambient), TMPDIR=str(self.directory))
         self.assert_success(self.run_create_cluster())
         commands = self.commands()
         lookup = commands.index("kind 1 get nodes --name osac-dev")
         reset = next(i for i, cmd in enumerate(commands) if cmd.endswith("rm -rf /kubelet/pki"))
-        creation = commands.index("kind 1 create cluster --name osac-dev --config config.yaml --wait 60s")
+        creation = next(i for i, cmd in enumerate(commands) if cmd.startswith("kind 1 create cluster"))
         self.assertLess(lookup, reset)
         self.assertLess(reset, creation)
-
-    def test_create_uses_kind_default_node_image(self):
-        self.env["MOCK_KIND_NODES"] = ""
-        self.assert_success(self.run_create_cluster())
-        self.assertIn(
-            "kind 1 create cluster --name osac-dev --config config.yaml --wait 60s",
-            self.commands(),
-        )
+        prefix = "kind 1 create cluster --name osac-dev --config config.yaml --wait 60s --kubeconfig "
+        self.assertTrue(commands[creation].startswith(prefix), commands[creation])
+        self.assertNotIn("--image ", commands[creation])
+        temporary = Path(commands[creation].removeprefix(prefix))
+        self.assertNotEqual(temporary, output)
+        self.assertTrue(temporary.is_relative_to(self.directory))
+        self.assertFalse(temporary.exists())
+        self.assertEqual(ambient.read_text(), "unrelated context\n")
+        self.assertEqual(output.read_text(), "stub kubeconfig\n")
+        self.assertEqual(output.stat().st_mode & 0o777, 0o600)
 
     def test_uninstall_deletes_cluster_before_storage_cleanup(self):
         self.assert_success(self.run_shell("delete_cluster osac-dev"))
@@ -877,6 +1165,8 @@ create_cluster osac-dev config.yaml {shlex.quote(str(self.directory / 'cluster.k
         installer.mkdir(parents=True)
         (module / "it").mkdir(parents=True)
         shutil.copy(INSTALLER / "Makefile", installer / "Makefile")
+        (installer / "scripts").mkdir()
+        shutil.copy(INSTALLER / "scripts/kind-images.mk", installer / "scripts/kind-images.mk")
         env = {key: value for key, value in self.env.items() if key != "FULFILLMENT_IT_REPORT_DIR"}
         phases = ["service-only", "networking-operator", "bmaas-disabled", "compute-storage"]
         cases = [("default", None), ("disabled", ""), ("relative", "../local-reports"),
@@ -919,6 +1209,8 @@ create_cluster osac-dev config.yaml {shlex.quote(str(self.directory / 'cluster.k
         installer.mkdir(parents=True)
         (checkout / "fulfillment-service" / "it").mkdir(parents=True)
         shutil.copy(INSTALLER / "Makefile", installer / "Makefile")
+        (installer / "scripts").mkdir()
+        shutil.copy(INSTALLER / "scripts/kind-images.mk", installer / "scripts/kind-images.mk")
         result = subprocess.run(
             ["make", "--no-print-directory", "-n", "-C", str(installer), "test",
              "PLATFORM=kind", "PROFILE=dev", "NS=osac", "SUITE=fulfillment", "MAKE=true"],
@@ -935,6 +1227,59 @@ create_cluster osac-dev config.yaml {shlex.quote(str(self.directory / 'cluster.k
         self.assertEqual(enabled, [["operator.enabled=false"], ["operator.enabled=true"],
                                    ["operator.enabled=false"], ["operator.enabled=true"]])
 
+    def test_native_provider_crds_are_selected_for_validation_and_installation(self):
+        """Render and install the same CRDs for native-provider and ordinary suites."""
+        for goal, count in (("install-infra", 3), ("install-dry-run", 1)):
+            for fake_crds in ("true", "false"):
+                with self.subTest(goal=goal, fake_crds=fake_crds):
+                    result = subprocess.run(
+                        ["make", "--no-print-directory", "-n", "-C", str(INSTALLER), goal,
+                         "PLATFORM=kind", "PROFILE=dev", "NS=osac", "MAKE=true",
+                         f"KIND_FAKE_CRDS={fake_crds}"],
+                        env=self.env, text=True, capture_output=True, timeout=15,
+                    )
+                    self.assert_success(result)
+                    commands = [line for line in result.stdout.replace("\\\n", " ").splitlines()
+                                if any(command in line for command in (
+                                    "render_chart_offline osac-infra ", "netbox_seed_check osac-infra ",
+                                    "helm template osac-infra ", "helm upgrade --install osac-infra ",
+                                ))]
+                    self.assertEqual(len(commands), count)
+                    for command in commands:
+                        self.assertIn(f"--set fakeCrds.enabled={fake_crds}", command)
+
+    def test_platform_images_reject_invalid_namespace_before_commands(self):
+        """Validate shared image-helper inputs before building or loading images."""
+        sentinel = self.directory / "namespace-command-ran"
+        for namespace in ("../other", f"osac; touch {sentinel}", f"$(shell touch {sentinel})"):
+            with self.subTest(namespace=namespace):
+                self.log.unlink(missing_ok=True)
+                result = subprocess.run(
+                    ["make", "--no-print-directory", "-C", str(INSTALLER), "test-platform-images",
+                     "PLATFORM=kind", "PROFILE=dev", f"NS={namespace}"],
+                    env=self.env, text=True, capture_output=True, timeout=15,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("ERROR: invalid NS", result.stderr)
+                self.assertFalse(sentinel.exists())
+                self.assertEqual(self.commands(), [])
+
+    def test_caas_delegates_test_to_the_suite(self):
+        probe = self.directory / "delegate.mk"
+        probe.write_text('override KUBECONFIG := $(value KUBECONFIG)\nexport KUBECONFIG\n'
+                         'test:\n\t@printf "delegated:%s:%s\\n" "$(CURDIR)" "$$KUBECONFIG"\n')
+        relative = 'link/../caller "$config"'
+        kubeconfig = f"{relative}::{self.directory / 'absolute'}"
+        expected = f"{INSTALLER / relative}::{self.directory / 'absolute'}"
+        result = subprocess.run(
+            ["make", "--no-print-directory", "-C", str(INSTALLER), "test",
+             "PLATFORM=kind", "PROFILE=dev", "NS=osac", "SUITE=caas",
+             f"MAKE=make -f {probe}", f"KUBECONFIG={kubeconfig}"],
+            env=self.env, text=True, capture_output=True, timeout=15,
+        )
+        self.assert_success(result)
+        self.assertIn(f"delegated:{REPO / 'tests/integration/caas'}:{expected}\n", result.stdout)
+
     def test_compute_storage_phase_uses_real_services_and_only_the_aap_recorder(self):
         result = subprocess.run(
             ["make", "--no-print-directory", "-n", "-C", str(INSTALLER), "test",
@@ -942,18 +1287,68 @@ create_cluster osac-dev config.yaml {shlex.quote(str(self.directory / 'cluster.k
             env=self.env, text=True, capture_output=True, timeout=15,
         )
         self.assert_success(result)
-        self.assertIn("fulfillment-service:it", result.stdout)
-        self.assertIn('container save localhost/fulfillment-service:it > "$tmpfile"', result.stdout)
-        self.assertIn("osac-operator:it", result.stdout)
+        self.assertIn("true test-platform-images", result.stdout)
+        images = subprocess.run(
+            ["make", "--no-print-directory", "-n", "-C", str(INSTALLER), "test-platform-images",
+             "PLATFORM=kind", "PROFILE=dev", "NS=osac", "MAKE=true"],
+            env=self.env, text=True, capture_output=True, timeout=15,
+        )
+        self.assert_success(images)
+        self.assertIn("fulfillment-service:it", images.stdout)
+        self.assertIn('container save localhost/fulfillment-service:it > "$tmpfile"', images.stdout)
+        self.assertIn("osac-operator:it", images.stdout)
         self.assertIn("operator.controllers.computeInstance=true", result.stdout)
         self.assertIn("operator.controllers.storage=true", result.stdout)
         self.assertIn("operator.controllers.volume=false", result.stdout)
         self.assertIn("operator.controllers.tenant=false", result.stdout)
         self.assertIn("operator.aap.url=http://compute-storage-aap.osac.svc.cluster.local:8080/api", result.stdout)
         self.assertIn("IT_TEST_SUITE=compute-storage", result.stdout)
-        self.assertIn("-p test_compute_storage_aap.py", result.stdout)
+        self.assertIn("cd ../fulfillment-service && go test -race ./it/testdata/computestorageaap", result.stdout)
         self.assertIn("--label-filter 'compute-storage'", result.stdout)
         self.assertNotIn("service.enabled=false", result.stdout)
+
+    def test_bmf_phase_runs_combined_controllers_with_controlled_aap(self):
+        self.write_command("kubectl", 'printf "kubectl %s\\n" "$*" >> "$MOCK_LOG"')
+        self.write_command("ginkgo", 'echo "application test stub" >> "$MOCK_LOG"')
+        result = subprocess.run(
+            ["make", "--no-print-directory", "-n", "-C", str(INSTALLER), "test",
+             "PLATFORM=kind", "PROFILE=dev", "NS=osac", "SUITE=bmf", "MAKE=true"],
+            env=self.env, text=True, capture_output=True, timeout=15,
+        )
+        self.assert_success(result)
+        self.assertIn("localhost/osac-operator:it", result.stdout)
+        self.assertIn("localhost/bmf-operator:it", result.stdout)
+        self.assertIn("scripts/test-bmf-handoff.sh", result.stdout)
+        self.assertEqual(self.commands(), [])
+
+        handoff_script = (INSTALLER / "scripts/test-bmf-handoff.sh").read_text()
+        self.assertIn("secrets.token_urlsafe(32)", handoff_script)
+        self.assertIn('token_secret="osac-aap-api-token-it-', handoff_script)
+        self.assertIn('bmf.env.aapTokenSecretName=${token_secret}', handoff_script)
+        self.assertIn('operator.aap.tokenSecret.name=${token_secret}', handoff_script)
+        self.assertIn("osac-aap-recorder.${NS}.svc.cluster.local:8080/api", handoff_script)
+        self.assertIn("global.networking.provisioningEnabled=true", handoff_script)
+        self.assertIn("global.networking.provisioningEnabled=false", handoff_script)
+        self.assertIn("bmaas-networking-enabled.xml", handoff_script)
+        self.assertIn("bmaas-networking-disabled.xml", handoff_script)
+        self.assertIn("--label-filter 'bmaas-networking'", handoff_script)
+        self.assertIn("--label-filter 'bmaas-networking-disabled'", handoff_script)
+
+    def test_operator_phase_uses_the_aap_recorder(self):
+        result = subprocess.run(
+            ["make", "--no-print-directory", "-n", "-C", str(INSTALLER), "test",
+             "PLATFORM=kind", "PROFILE=dev", "NS=osac", "SUITE=operator", "MAKE=true"],
+            env=self.env, text=True, capture_output=True, timeout=15,
+        )
+        self.assert_success(result)
+        self.assertIn("osac-operator:it", result.stdout)
+        self.assertIn("global.networking.provisioningEnabled=false", result.stdout)
+        # The operator points at the recorder the spec installs before it
+        # creates a ComputeInstance; the same inline override shape the
+        # compute-storage phase uses.
+        self.assertIn("operator.aap.url=http://osac-aap-recorder.osac.svc.cluster.local:8080/api", result.stdout)
+        self.assertIn("operator.aap.statusPollInterval=1s", result.stdout)
+        self.assertIn("IT_TEST_SUITE=operator", result.stdout)
 
     def test_service_only_phase_excludes_compute_storage_specs(self):
         result = subprocess.run(
@@ -965,11 +1360,31 @@ create_cluster osac-dev config.yaml {shlex.quote(str(self.directory / 'cluster.k
         service_only = next(line for line in result.stdout.splitlines() if "--skip " in line)
         self.assertIn("ComputeInstance storage handoff", service_only)
 
+    def test_fulfillment_suite_does_not_require_extra_system_project_credential(self):
+        result = subprocess.run(
+            ["make", "--no-print-directory", "-n", "-C", str(INSTALLER), "test",
+             "PLATFORM=kind", "PROFILE=dev", "NS=osac", "SUITE=fulfillment", "MAKE=true"],
+            env=self.env, text=True, capture_output=True, timeout=15,
+        )
+        self.assert_success(result)
+        self.assertGreaterEqual(result.stdout.count("ginkgo run "), 4)
+        self.assertNotIn("IT_SYSTEM_PROJECT_PROVISIONER", result.stdout)
+        self.assertNotIn("osac-tenant-project-provisioner", result.stdout)
+        self.assertNotIn("systemProjectProvisioning.enabled", result.stdout)
+
     def prepare_helm_dependencies(self):
         installer = self.directory / "installer"
         infra = installer / "charts/osac-infra"
         infra.mkdir(parents=True)
         shutil.copy(INSTALLER / "Makefile", installer / "Makefile")
+        # install-infra validates NS through validate-ns before its Helm
+        # dependency prerequisites run, so the sandbox needs the library
+        # the Makefile sources for that check (lib.sh also sources oc.sh).
+        scripts = installer / "scripts"
+        scripts.mkdir()
+        shutil.copy(INSTALLER / "scripts/lib.sh", scripts / "lib.sh")
+        shutil.copy(INSTALLER / "scripts/oc.sh", scripts / "oc.sh")
+        shutil.copy(INSTALLER / "scripts/kind-images.mk", scripts / "kind-images.mk")
         shutil.copy(INSTALLER / "charts/osac-infra/Chart.yaml", infra / "Chart.yaml")
         # One pinned archive per dependency declared in Chart.yaml; the Makefile
         # derives its build targets from the same list.
@@ -1060,6 +1475,8 @@ fi
                     self.assertEqual(len(commands), 1, result.stdout)
                     args = commands[0]
                     self.assertEqual(args[3], release)
+                    self.assertEqual(args[args.index("--kubeconfig") + 1], "$KIND_KUBECONFIG")
+                    self.assertEqual(args[args.index("--kube-context") + 1], "kind-osac-dev")
                     if release == "osac-devstack":
                         self.assertNotIn("--force-conflicts", args)
                         self.assertIn("ui.enabled=true", args)
@@ -1109,6 +1526,51 @@ exec /usr/bin/mktemp "$@"
         self.assertIn("docker save test/operator:latest", self.commands())
         self.assertTrue(any(cmd.startswith("kind 0 load image-archive ") for cmd in self.commands()))
 
+    def test_shared_image_loader_uses_unique_portable_archives_and_cleans_failures(self):
+        """Exercise both archive branches of the shared Make macro with BSD templates."""
+        self.write_command("mktemp", '''
+[[ "${!#}" == *XXXXXX ]] || { echo 'invalid BSD mktemp template' >&2; exit 1; }
+file=$(/usr/bin/mktemp "$@")
+printf 'archive %s\\n' "$file" >> "$MOCK_LOG"
+printf '%s\\n' "$file"
+''')
+        self.write_command("runtime", '''
+if [[ "$1 $2" == 'container save' ]]; then
+  [[ "${MOCK_SAVE_FAILURE:-0}" == 0 ]] || exit 17
+  echo 'stub archive'
+else
+  kind "$@"
+fi
+''')
+        self.write_command("podman", '''
+[[ "$1" == save && "$3" == -o ]] || exit 1
+[[ "${MOCK_SAVE_FAILURE:-0}" == 0 ]] || exit 17
+echo 'stub archive' > "$4"
+''')
+        makefile = self.directory / "images.mk"
+        makefile.write_text(
+            "SHELL := /bin/bash\n.SHELLFLAGS := -ec\n"
+            f"include {INSTALLER / 'scripts/kind-images.mk'}\n"
+            "load:\n\t$(call kind-load-image,test/image:latest)\n"
+        )
+        archives = []
+        for required in ("true", "false"):
+            for failure in ("0", "0", "1"):
+                with self.subTest(runtime=required, failure=failure):
+                    self.env["MOCK_SAVE_FAILURE"] = failure
+                    result = subprocess.run(
+                        ["make", "--no-print-directory", "-f", str(makefile), "load",
+                         f"KIND_RUNTIME_REQUIRED={required}", "KIND_RUNTIME_CMD=runtime",
+                         "CONTAINER_TOOL=podman", "KIND_CLUSTER_NAME=osac-dev-caas"],
+                        env=self.env, text=True, capture_output=True, timeout=15,
+                    )
+                    self.assertEqual(result.returncode == 0, failure == "0", result.stderr)
+                    archive = [line.removeprefix("archive ") for line in self.commands()
+                               if line.startswith("archive ")][-1]
+                    self.assertFalse(Path(archive).exists(), "temporary archive leaked")
+                    archives.append(archive)
+        self.assertEqual(len(set(archives)), len(archives))
+
     def test_image_load_reports_authentication_failure_before_saving(self):
         self.env["MOCK_AUTH_DENIED"] = "1"
         result = self.run_image_load_target("kind-load-image", "dev-full", "podman")
@@ -1133,6 +1595,23 @@ exec /usr/bin/mktemp "$@"
         self.assertTrue(any(cmd.startswith("kind 0 load image-archive ") for cmd in self.commands()))
         self.assertFalse(any(cmd.startswith("sudo ") for cmd in self.commands()))
 
+    def test_devfull_arm64_preflight_requires_uv(self):
+        """Fail before setup when the ARM64 image build lacks uv."""
+        self.env["KIND_EXPERIMENTAL_PROVIDER"] = "docker"
+        self.env["KIND_REQUIRE_UV"] = "true"
+        self.env["MOCK_OS"] = "Darwin"
+        for tool in ("curl", "openssl", "python3"):
+            self.write_command(tool, "exit 0")
+        (self.bin / "dirname").symlink_to(shutil.which("dirname"))
+        self.env["PATH"] = str(self.bin)
+        result = subprocess.run(
+            ["/bin/bash", str(RUNTIME), "check"],
+            env=self.env, text=True, capture_output=True, timeout=15,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Missing required tools: uv", result.stderr)
+        self.assertFalse(any(line.startswith("docker info") for line in self.commands()))
+
     def test_installer_ui_load_propagates_the_selected_profile(self):
         result = subprocess.run(
             ["make", "--no-print-directory", "-n", "-C", str(INSTALLER), "kind-load-images", "PLATFORM=kind", "PROFILE=dev-full", "NS=osac"],
@@ -1140,6 +1619,629 @@ exec /usr/bin/mktemp "$@"
         )
         self.assert_success(result)
         self.assertIn('KIND_PROFILE=dev-full KIND_OSAC_NAMESPACE=osac', result.stdout)
+        metering_load = result.stdout.find(
+            'kind-load-image.sh" "ghcr.io/osac-project/metering-service:latest"'
+        )
+        ui_load = result.stdout.find('kind-load-image.sh" "ghcr.io/osac-project/osac-ui:latest"')
+        self.assertGreaterEqual(metering_load, 0, result.stdout)
+        self.assertGreater(ui_load, metering_load, result.stdout)
+
+    def test_arm64_devfull_install_builds_and_loads_all_images_before_osac(self):
+        """Check the Apple Silicon install builds and loads all local images first."""
+        result = subprocess.run(
+            [
+                "make", "--no-print-directory", "-n", "-C", str(INSTALLER), "install",
+                "PLATFORM=kind", "PROFILE=dev-full", "NS=osac",
+                "CONTAINER_TOOL=docker", "KIND_EXPERIMENTAL_PROVIDER=docker",
+                "HOST_IS_MAC_ARM=true",
+            ],
+            env=self.env, text=True, capture_output=True, timeout=30,
+        )
+        self.assert_success(result)
+
+        output = result.stdout
+        builds = [
+            "image-build IMG=ghcr.io/osac-project/fulfillment-service:latest",
+            "image-build IMG=ghcr.io/osac-project/osac-operator:latest",
+            "image-build IMG=ghcr.io/osac-project/metering-service:latest",
+            "execution-environment-build IMG=ghcr.io/osac-project/osac-aap:latest",
+            "build -f ../osac-ui/Containerfile -t ghcr.io/osac-project/osac-ui:latest ..",
+        ]
+        build_positions = [output.find(command) for command in builds]
+        self.assertTrue(all(position >= 0 for position in build_positions), output)
+        osac_install = output.find("helm upgrade --install osac ")
+        devstack_install = output.find("helm upgrade --install osac-devstack ")
+        self.assertGreater(osac_install, max(build_positions), output)
+        self.assertGreater(devstack_install, osac_install, output)
+        fedora_prepare = "bash scripts/dev-full/build-fedora-image.sh "
+        self.assertEqual(output.count(fedora_prepare), 1, output)
+        self.assertGreater(output.find(fedora_prepare), osac_install, output)
+        self.assertLess(output.find(fedora_prepare), devstack_install, output)
+        self.assertIn("kind-build-load-images", output)
+        self.assertIn("KIND_REQUIRE_UV=true", output)
+        self.assertNotIn("container save quay.io/openshift/origin-cli:4.19", output)
+        preflight = output.find("scripts/dev-full/kind-runtime.sh check")
+        cluster_create = output.find("scripts/dev-full/kind-runtime.sh create-cluster")
+        preflight_line = next(
+            (line for line in output.splitlines() if "scripts/dev-full/kind-runtime.sh check" in line),
+            "",
+        )
+        self.assertGreaterEqual(preflight, 0, output)
+        self.assertIn("KIND_REQUIRE_UV=true", preflight_line)
+        self.assertGreater(cluster_create, preflight, output)
+        aap_cli_image = output.find(
+            "build-arm64-cli-image.sh osac-dev quay.io/openshift/origin-cli:4.19 4.19.0"
+        )
+        aap_build = output.find(
+            "execution-environment-build IMG=ghcr.io/osac-project/osac-aap:latest"
+        )
+        self.assertGreaterEqual(aap_cli_image, 0, output)
+        self.assertGreater(aap_build, aap_cli_image, output)
+        self.assertIn(
+            'kind-load-image.sh" "ghcr.io/osac-project/metering-service:latest"',
+            output,
+        )
+        self.assertIn(
+            'kind-load-image.sh" "ghcr.io/osac-project/osac-ui:latest"',
+            output,
+        )
+        for image in (
+            "kind-load-image IMG=ghcr.io/osac-project/fulfillment-service:latest",
+            "kind-load-image IMG=ghcr.io/osac-project/osac-operator:latest",
+            "kind-load-image IMG=ghcr.io/osac-project/osac-aap:latest",
+        ):
+            self.assertIn(image, output)
+
+        mixed_runtime_result = subprocess.run(
+            [
+                "make", "--no-print-directory", "-n", "-C", str(INSTALLER), "install",
+                "PLATFORM=kind", "PROFILE=dev-full", "NS=osac",
+                "CONTAINER_TOOL=docker", "KIND_EXPERIMENTAL_PROVIDER=podman",
+                "HOST_IS_MAC_ARM=true",
+            ],
+            env=self.env, text=True, capture_output=True, timeout=30,
+        )
+        self.assert_success(mixed_runtime_result)
+        mixed_output = mixed_runtime_result.stdout
+        self.assertEqual(mixed_output.count(fedora_prepare), 1, mixed_output)
+        copy_out = mixed_output.find("container save quay.io/openshift/origin-cli:4.19")
+        copy_in = mixed_output.find("docker load -i")
+        mixed_aap_build = mixed_output.find(
+            "execution-environment-build IMG=ghcr.io/osac-project/osac-aap:latest"
+        )
+        self.assertGreaterEqual(copy_out, 0, mixed_output)
+        self.assertGreater(copy_in, copy_out, mixed_output)
+        self.assertGreater(mixed_aap_build, copy_in, mixed_output)
+
+        linux_result = subprocess.run(
+            [
+                "make", "--no-print-directory", "-n", "-C", str(INSTALLER), "install",
+                "PLATFORM=kind", "PROFILE=dev-full", "NS=osac",
+                "CONTAINER_TOOL=docker", "HOST_IS_MAC_ARM=false",
+            ],
+            env=self.env, text=True, capture_output=True, timeout=30,
+        )
+        self.assert_success(linux_result)
+        self.assertNotIn("kind-build-load-images", linux_result.stdout)
+        self.assertNotIn("metering-service:latest", linux_result.stdout)
+        self.assertNotIn("origin-cli:4.19", linux_result.stdout)
+
+    def _run_inotify(self):
+        """Run the shared helper with only stubbed host commands."""
+        return self.run_shell(
+            'source "${SCRIPT_DIR}/../lib.sh"; ensure_inotify_instances')
+
+    def _run_inotify_make(self, provider):
+        """Exercise provider transport through the real Make recipe."""
+        return subprocess.run(
+            ["make", "--no-print-directory", "-C", str(INSTALLER),
+             "ensure-inotify", f"KIND_EXPERIMENTAL_PROVIDER={provider}"],
+            env=self.env, text=True, capture_output=True, timeout=15)
+
+    def test_inotify_make_provider_is_data(self):
+        """Reject shell metacharacters without executing provider contents."""
+        target = self.directory / "max_user_instances"
+        target.write_text("1024\n")
+        self.env["_INOTIFY_INSTANCES_FILE"] = str(target)
+        marker = self.directory / "injected-marker"
+        for provider in (f'docker"; printf injected > {marker}; #',
+                         f'podman$$(printf injected > {marker})',
+                         "unknown", "docker podman"):
+            with self.subTest(provider=provider):
+                marker.unlink(missing_ok=True)
+                result = self._run_inotify_make(provider)
+                self.assertFalse(marker.exists(), "provider was executed as shell source")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("unsupported inotify provider", result.stderr)
+                self.assertEqual(target.read_text(), "1024\n")
+
+    def test_inotify_podman_effective_transport(self):
+        """Saved remote targets matter only in effective API remote mode."""
+        target = self.directory / "max_user_instances"
+        self.env["_INOTIFY_INSTANCES_FILE"] = str(target)
+        self.env["MOCK_UID"] = "0"
+        cases = (("false", "ssh://sentinel@remote.invalid/socket", True),
+                 ("true", "ssh://sentinel@remote.invalid/socket", False),
+                 ("true", "tcp://sentinel.invalid:1234", False),
+                 ("true", "unix:///run/podman/podman.sock", True),
+                 ("true", "", False),
+                 ("true", "unknown://sentinel", False),
+                 ("true", "unix:///run/podman.sock\nssh://sentinel", False),
+                 ("", "unix:///run/podman/podman.sock", False),
+                 ("unknown", "unix:///run/podman/podman.sock", False))
+        for mode, uri, allowed in cases:
+            for value in ("128", "1024"):
+                with self.subTest(mode=mode, uri=uri, value=value):
+                    self.log.unlink(missing_ok=True)
+                    target.write_text(value + "\n")
+                    self.env.update(MOCK_PODMAN_REMOTE=mode, MOCK_PODMAN_URI=uri)
+                    result = self._run_inotify_make("podman")
+                    self.assertEqual(result.returncode == 0, allowed, result.stderr)
+                    self.assertNotIn("sentinel", result.stdout + result.stderr)
+                    self.assertNotIn("docker context show", self.commands())
+                    if not allowed:
+                        self.assertEqual(target.read_text().strip(), value)
+                        self.assertFalse(any(command.startswith(("sysctl ", "sudo "))
+                                             for command in self.commands()))
+                    if mode == "false":
+                        self.assertFalse(any("system connection list" in command
+                                             for command in self.commands()))
+
+    def test_inotify_podman_metadata_failure_and_host_override(self):
+        """Fail closed on unsupported metadata while honoring explicit Unix hosts."""
+        target = self.directory / "max_user_instances"
+        self.env["_INOTIFY_INSTANCES_FILE"] = str(target)
+        self.env.update(MOCK_UID="0", MOCK_PODMAN_REMOTE="true",
+                        MOCK_PODMAN_URI="ssh://sentinel@remote.invalid/socket")
+        for failure in ("1", "2"):
+            with self.subTest(failure=failure):
+                self.log.unlink(missing_ok=True)
+                target.write_text("1024\n")
+                self.env["MOCK_PODMAN_METADATA_FAILURE"] = failure
+                result = self._run_inotify()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("sentinel", result.stdout + result.stderr)
+                self.assertFalse(any(command.startswith(("sysctl ", "sudo "))
+                                     for command in self.commands()))
+        self.env["MOCK_PODMAN_METADATA_FAILURE"] = "0"
+        self.env["CONTAINER_HOST"] = "unix:///run/podman/podman.sock"
+        target.write_text("128\n")
+        self.assert_success(self._run_inotify())
+        self.assertEqual(target.read_text().strip(), "512")
+
+    def test_inotify_docker_does_not_query_podman(self):
+        """An unselected Podman runtime cannot block a local Docker target."""
+        target = self.directory / "max_user_instances"
+        target.write_text("128\n")
+        self.env.update(_INOTIFY_INSTANCES_FILE=str(target), MOCK_UID="0",
+                        MOCK_PODMAN_METADATA_FAILURE="1")
+        self.assert_success(self._run_inotify_make("docker"))
+        self.assertFalse(any(command.startswith("podman ") for command in self.commands()))
+
+    def test_inotify_write_errors_are_sanitized(self):
+        """Categorize failures without disclosing arbitrary privileged stderr."""
+        target = self.directory / "max_user_instances"
+        self.env["_INOTIFY_INSTANCES_FILE"] = str(target)
+        cases = (("sysctl: sentinel-host.invalid /sentinel/path sentinel-token Read-only file system", "read-only filesystem"),
+                 ("sysctl: sentinel-host.invalid Invalid argument", "invalid argument"),
+                 ("sysctl: permission denied /sentinel/path", "permission denied"),
+                 ("sysctl: sentinel-token unrecognized failure", "write command failed"))
+        for uid in ("0", "1000"):
+            for diagnostic, category in cases:
+                with self.subTest(uid=uid, category=category):
+                    target.write_text("128\n")
+                    self.env.update(MOCK_UID=uid, MOCK_NOPASSWD="1",
+                                    MOCK_SYSCTL_FAILURE="1", MOCK_SYSCTL_ERROR=diagnostic)
+                    result = self._run_inotify()
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(category, result.stderr)
+                    self.assertNotIn("sentinel", result.stderr + result.stdout)
+                    self.assertNotIn("passwordless sudo", result.stderr)
+                    self.assertEqual(result.stdout, "")
+        self.env.update(MOCK_UID="1000", MOCK_NOPASSWD="0", MOCK_SYSCTL_FAILURE="0")
+        for diagnostic, category in (
+                ("sudo: unable to resolve host sentinel-host.invalid\nsudo: a password is required", "passwordless sudo"),
+                ("sudo: unable to initialize policy plugin /sentinel/path", "sudo policy plugin failure"),
+                ("sudo: sentinel-token is not allowed to execute command", "authorization denied")):
+            with self.subTest(category=category):
+                target.write_text("128\n")
+                self.env["MOCK_SUDO_ERROR"] = diagnostic
+                result = self._run_inotify()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(category, result.stderr)
+                self.assertNotIn("sentinel", result.stderr + result.stdout)
+                self.assertEqual(result.stdout, "")
+
+    def test_inotify_sufficient_values_skip_write(self):
+        """Values >= 512 are preserved with no sysctl or elevation."""
+        for value in ("512", "1024", "65536"):
+            with self.subTest(value=value):
+                self.log.unlink(missing_ok=True)
+                inotify = self.directory / "max_user_instances"
+                inotify.write_text(f"{value}\n")
+                self.env["_INOTIFY_INSTANCES_FILE"] = str(inotify)
+                self.assert_success(self._run_inotify())
+                self.assertEqual(inotify.read_text().strip(), value)
+                cmds = self.commands()
+                self.assertFalse(
+                    any("sysctl" in command for command in cmds))
+                self.assertFalse(
+                    any(command.startswith("sudo ") for command in cmds))
+
+    def test_inotify_low_as_root_raises_to_floor(self):
+        """Root user: direct sysctl -w, no sudo, verifies."""
+        for initial in ("128", "0"):
+            with self.subTest(initial=initial):
+                self.log.unlink(missing_ok=True)
+                inotify = self.directory / "max_user_instances"
+                inotify.write_text(f"{initial}\n")
+                self.env["_INOTIFY_INSTANCES_FILE"] = str(inotify)
+                self.env["MOCK_UID"] = "0"
+                self.assert_success(self._run_inotify())
+                self.assertEqual(
+                    inotify.read_text().strip(), "512")
+                cmds = self.commands()
+                self.assertIn(
+                    "sysctl -w fs.inotify.max_user_instances=512",
+                    cmds)
+                self.assertFalse(
+                    any(command.startswith("sudo ") for command in cmds))
+        self.env["MOCK_UID"] = "1000"
+
+    def test_inotify_low_nonroot_uses_passwordless_sudo(self):
+        """Non-root: sudo -n sysctl write."""
+        inotify = self.directory / "max_user_instances"
+        inotify.write_text("128\n")
+        self.env["_INOTIFY_INSTANCES_FILE"] = str(inotify)
+        self.env["MOCK_NOPASSWD"] = "1"
+        self.assert_success(self._run_inotify())
+        self.assertEqual(inotify.read_text().strip(), "512")
+        self.assertIn(
+            "sudo -n sysctl -w fs.inotify.max_user_instances=512",
+            self.commands())
+        self.env["MOCK_NOPASSWD"] = "0"
+
+    def test_inotify_writes_only_target_key(self):
+        """Exactly one sysctl call with the one expected key."""
+        inotify = self.directory / "max_user_instances"
+        inotify.write_text("128\n")
+        self.env["_INOTIFY_INSTANCES_FILE"] = str(inotify)
+        self.env["MOCK_UID"] = "0"
+        self.assert_success(self._run_inotify())
+        sysctl_cmds = [
+            command for command in self.commands() if command.startswith("sysctl ")]
+        self.assertEqual(len(sysctl_cmds), 1)
+        self.assertEqual(
+            sysctl_cmds[0],
+            "sysctl -w fs.inotify.max_user_instances=512")
+        self.env["MOCK_UID"] = "1000"
+
+    def test_inotify_missing_proc_file_errors(self):
+        """Missing instances file returns error."""
+        absent = self.directory / "absent" / "max_user_instances"
+        self.env["_INOTIFY_INSTANCES_FILE"] = str(absent)
+        result = self._run_inotify()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not found", result.stderr)
+
+    def test_inotify_invalid_value_errors(self):
+        """Non-numeric value returns error."""
+        inotify = self.directory / "max_user_instances"
+        inotify.write_text("garbage\n")
+        self.env["_INOTIFY_INSTANCES_FILE"] = str(inotify)
+        result = self._run_inotify()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("could not read a numeric value", result.stderr)
+
+    def test_inotify_sysctl_write_failure_errors(self):
+        """sysctl write failure stops with error."""
+        inotify = self.directory / "max_user_instances"
+        inotify.write_text("128\n")
+        self.env["_INOTIFY_INSTANCES_FILE"] = str(inotify)
+        self.env["MOCK_UID"] = "0"
+        self.env["MOCK_SYSCTL_FAILURE"] = "1"
+        result = self._run_inotify()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("failed", result.stderr)
+        self.assertEqual(inotify.read_text().strip(), "128")
+        self.env["MOCK_UID"] = "1000"
+        self.env["MOCK_SYSCTL_FAILURE"] = "0"
+
+    def test_inotify_verify_still_low_after_write_errors(self):
+        """Write succeeds but re-read still low returns error."""
+        inotify = self.directory / "max_user_instances"
+        inotify.write_text("128\n")
+        self.env["_INOTIFY_INSTANCES_FILE"] = str(inotify)
+        self.env["MOCK_UID"] = "0"
+        self.env["MOCK_SYSCTL_NOOP"] = "1"
+        result = self._run_inotify()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("after write", result.stderr)
+        self.env["MOCK_UID"] = "1000"
+        self.env["MOCK_SYSCTL_NOOP"] = "0"
+
+    def test_inotify_non_linux_fails_with_guidance(self):
+        """Non-Linux host fails with actionable guidance."""
+        inotify = self.directory / "max_user_instances"
+        inotify.write_text("128\n")
+        self.env["_INOTIFY_INSTANCES_FILE"] = str(inotify)
+        self.env["MOCK_OS"] = "Darwin"
+        result = self._run_inotify()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("native Linux", result.stderr)
+        self.assertIn("512", result.stderr)
+        self.assertEqual(inotify.read_text().strip(), "128")
+        self.assertFalse(
+            any("sysctl" in command for command in self.commands()))
+        self.env["MOCK_OS"] = "Linux"
+
+    def test_inotify_remote_container_host_fails_closed(self):
+        """Remote CONTAINER_HOST/DOCKER_HOST: no sysctl, no
+        endpoint value in stderr."""
+        inotify = self.directory / "max_user_instances"
+        for var, url in (
+            ("CONTAINER_HOST", "ssh://sentinel-user@sentinel-host"),
+            ("CONTAINER_HOST", "tcp://192.0.2.1:2375"),
+            ("DOCKER_HOST", "tcp://sentinel-dock:2376"),
+        ):
+            for val in ("128", "1024"):
+                with self.subTest(var=var, url=url, val=val):
+                    self.log.unlink(missing_ok=True)
+                    inotify.write_text(f"{val}\n")
+                    self.env["_INOTIFY_INSTANCES_FILE"] = str(inotify)
+                    self.env[var] = url
+                    result = self._run_inotify()
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("remote", result.stderr)
+                    self.assertNotIn("sentinel", result.stderr)
+                    self.assertEqual(
+                        inotify.read_text().strip(), val)
+                    self.assertFalse(any(
+                        "sysctl" in command for command in self.commands()))
+                    self.assertFalse(any(
+                        command.startswith("sudo ") for command in
+                        self.commands()))
+                    del self.env[var]
+
+    def test_inotify_mixed_endpoints_remote_detected(self):
+        """Local unix in one var must not mask remote in the other."""
+        inotify = self.directory / "max_user_instances"
+        cases = (
+            {"CONTAINER_HOST": "unix:///run/podman.sock",
+             "DOCKER_HOST": "tcp://example.invalid:2376"},
+            {"CONTAINER_HOST": "ssh://sentinel@remote.invalid",
+             "DOCKER_HOST": "unix:///var/run/docker.sock"},
+        )
+        for env_set in cases:
+            for val in ("128", "1024"):
+                with self.subTest(env=env_set, val=val):
+                    self.log.unlink(missing_ok=True)
+                    inotify.write_text(f"{val}\n")
+                    self.env["_INOTIFY_INSTANCES_FILE"] = str(inotify)
+                    for variable, value in env_set.items():
+                        self.env[variable] = value
+                    result = self._run_inotify()
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("remote", result.stderr)
+                    self.assertNotIn("sentinel", result.stderr)
+                    self.assertEqual(
+                        inotify.read_text().strip(), val)
+                    self.assertFalse(any(
+                        "sysctl" in command for command in self.commands()))
+                    for variable in env_set:
+                        del self.env[variable]
+
+    def test_inotify_local_unix_socket_proceeds(self):
+        """CONTAINER_HOST=unix://... is local, guard proceeds."""
+        inotify = self.directory / "max_user_instances"
+        inotify.write_text("128\n")
+        self.env["_INOTIFY_INSTANCES_FILE"] = str(inotify)
+        self.env["MOCK_UID"] = "0"
+        self.env["CONTAINER_HOST"] = "unix:///run/podman.sock"
+        self.assert_success(self._run_inotify())
+        self.assertEqual(inotify.read_text().strip(), "512")
+        del self.env["CONTAINER_HOST"]
+        self.env["MOCK_UID"] = "1000"
+
+    def test_inotify_named_connection_fails_closed(self):
+        """Named Podman connection / Docker context: error,
+        no connection/context name in stderr."""
+        inotify = self.directory / "max_user_instances"
+        for var in ("CONTAINER_CONNECTION", "DOCKER_CONTEXT"):
+            with self.subTest(var=var):
+                self.log.unlink(missing_ok=True)
+                inotify.write_text("128\n")
+                self.env["_INOTIFY_INSTANCES_FILE"] = str(inotify)
+                self.env[var] = "sentinel-ctx-name"
+                result = self._run_inotify()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("engine host", result.stderr)
+                self.assertNotIn("sentinel", result.stderr)
+                self.assertEqual(
+                    inotify.read_text().strip(), "128")
+                self.assertFalse(any(
+                    "sysctl" in command for command in self.commands()))
+                del self.env[var]
+
+    def test_inotify_sudo_not_authorized_errors(self):
+        """Non-root without passwordless sudo fails actionably."""
+        inotify = self.directory / "max_user_instances"
+        inotify.write_text("128\n")
+        self.env["_INOTIFY_INSTANCES_FILE"] = str(inotify)
+        result = self._run_inotify()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("passwordless sudo", result.stderr)
+        self.assertIn("passwordless sudo required", result.stderr)
+        self.assertEqual(inotify.read_text().strip(), "128")
+
+    def test_inotify_baseline_install_infra_unchanged(self):
+        """Existing install-infra flow does not touch inotify."""
+        inotify = self.directory / "max_user_instances"
+        inotify.write_text("128\n")
+        self.env["_INOTIFY_INSTANCES_FILE"] = str(inotify)
+        self.assert_success(self.run_direct_infra())
+        self.assertEqual(inotify.read_text().strip(), "128")
+        self.assertFalse(
+            any("sysctl" in command for command in self.commands()))
+
+    def test_inotify_ensure_make_target(self):
+        """make ensure-inotify invokes the guard."""
+        inotify = self.directory / "max_user_instances"
+        inotify.write_text("128\n")
+        self.env["_INOTIFY_INSTANCES_FILE"] = str(inotify)
+        self.env["MOCK_UID"] = "0"
+        result = subprocess.run(
+            ["/usr/bin/make", "--no-print-directory",
+             "-C", str(INSTALLER), "ensure-inotify"],
+            env=self.env, text=True, capture_output=True,
+            timeout=15)
+        self.assert_success(result)
+        self.assertEqual(inotify.read_text().strip(), "512")
+        self.assertIn(
+            "sysctl -w fs.inotify.max_user_instances=512",
+            self.commands())
+        self.env["MOCK_UID"] = "1000"
+
+    def test_inotify_persisted_docker_context_refused(self):
+        """Refuse non-default Docker contexts before any limit success."""
+        self.env["KIND_EXPERIMENTAL_PROVIDER"] = "docker"
+        self.env["MOCK_DOCKER_CONTEXT"] = "sentinel-private-context"
+        self.env["MOCK_UID"] = "0"
+        inotify = self.directory / "max_user_instances"
+        self.env["_INOTIFY_INSTANCES_FILE"] = str(inotify)
+        for value in ("128", "1024"):
+            with self.subTest(value=value):
+                self.log.unlink(missing_ok=True)
+                inotify.write_text(f"{value}\n")
+                result = self._run_inotify()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Docker context", result.stderr)
+                self.assertNotIn("sentinel", result.stderr + result.stdout)
+                self.assertEqual(inotify.read_text().strip(), value)
+                self.assertFalse(any("sysctl" in cmd or cmd.startswith("sudo ")
+                                     for cmd in self.commands()))
+
+    def test_inotify_docker_default_and_host_override(self):
+        """Allow default Docker and its explicit local Unix-host override."""
+        self.env["KIND_EXPERIMENTAL_PROVIDER"] = "docker"
+        self.env["MOCK_UID"] = "0"
+        inotify = self.directory / "max_user_instances"
+        self.env["_INOTIFY_INSTANCES_FILE"] = str(inotify)
+        for host in ("", "unix:///var/run/docker.sock"):
+            with self.subTest(host=host):
+                self.log.unlink(missing_ok=True)
+                self.env["DOCKER_HOST"] = host
+                self.env["MOCK_DOCKER_CONTEXT"] = (
+                    "sentinel-private-context" if host else "default")
+                inotify.write_text("128\n")
+                result = self._run_inotify()
+                self.assert_success(result)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("docker context show", self.commands())
+                self.assertEqual(inotify.read_text().strip(), "512")
+
+    def test_inotify_podman_ignores_persisted_docker_context(self):
+        """An unselected Docker context cannot prevent local Podman setup."""
+        self.env["MOCK_DOCKER_CONTEXT"] = "sentinel-private-context"
+        self.env["MOCK_CONTEXT_FAILURE"] = "1"
+        self.env["MOCK_UID"] = "0"
+        inotify = self.directory / "max_user_instances"
+        self.env["_INOTIFY_INSTANCES_FILE"] = str(inotify)
+        for provider in ("podman", ""):
+            with self.subTest(provider=provider):
+                self.log.unlink(missing_ok=True)
+                self.env["KIND_EXPERIMENTAL_PROVIDER"] = provider
+                inotify.write_text("128\n")
+                self.assert_success(self._run_inotify())
+                self.assertNotIn("docker context show", self.commands())
+                self.assertEqual(inotify.read_text().strip(), "512")
+
+    def test_inotify_docker_context_probe_fails_closed(self):
+        """Failed context discovery never falls through to a local write."""
+        self.env["KIND_EXPERIMENTAL_PROVIDER"] = "docker"
+        self.env["MOCK_CONTEXT_FAILURE"] = "1"
+        inotify = self.directory / "max_user_instances"
+        inotify.write_text("128\n")
+        self.env["_INOTIFY_INSTANCES_FILE"] = str(inotify)
+        result = self._run_inotify()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Docker context", result.stderr)
+        self.assertNotIn("sentinel", result.stderr + result.stdout)
+        self.assertFalse(any("sysctl" in cmd or cmd.startswith("sudo ")
+                             for cmd in self.commands()))
+
+    def test_inotify_auto_detects_docker_without_podman(self):
+        """Use Docker context checks when Podman-first discovery falls back."""
+        (self.bin / "podman").unlink()
+        for name in ("bash", "dirname", "cat"):
+            (self.bin / name).symlink_to(shutil.which(name))
+        self.env["PATH"] = str(self.bin)
+        self.env.pop("KIND_EXPERIMENTAL_PROVIDER")
+        self.env["MOCK_DOCKER_CONTEXT"] = "sentinel-private-context"
+        self.env["MOCK_UID"] = "0"
+        inotify = self.directory / "max_user_instances"
+        inotify.write_text("128\n")
+        self.env["_INOTIFY_INSTANCES_FILE"] = str(inotify)
+        result = self._run_inotify()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Docker context", result.stderr)
+        self.assertNotIn("sentinel", result.stderr + result.stdout)
+        self.assertEqual(inotify.read_text().strip(), "128")
+
+    def test_inotify_make_explicit_provider_checks_context(self):
+        """Honor the Make provider override rather than installed binaries."""
+        self.env["MOCK_DOCKER_CONTEXT"] = "sentinel-private-context"
+        self.env["MOCK_UID"] = "0"
+        inotify = self.directory / "max_user_instances"
+        inotify.write_text("128\n")
+        self.env["_INOTIFY_INSTANCES_FILE"] = str(inotify)
+        self.env.pop("KIND_EXPERIMENTAL_PROVIDER")
+        result = subprocess.run(
+            ["make", "--no-print-directory", "-C", str(INSTALLER),
+             "ensure-inotify", "KIND_EXPERIMENTAL_PROVIDER=docker"],
+            env=self.env, text=True, capture_output=True, timeout=15)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Docker context", result.stderr)
+        self.assertNotIn("sentinel", result.stderr + result.stdout)
+        self.assertEqual(inotify.read_text().strip(), "128")
+
+    def test_inotify_write_diagnostics_do_not_blame_sudo(self):
+        """Sanitize sysctl failures without suggesting unrelated sudo policy."""
+        inotify = self.directory / "max_user_instances"
+        self.env["_INOTIFY_INSTANCES_FILE"] = str(inotify)
+        self.env["MOCK_SYSCTL_FAILURE"] = "1"
+        self.env["MOCK_NOPASSWD"] = "1"
+        for uid in ("0", "1000"):
+            for diagnostic, category in (
+                    ("sysctl: setting key: Read-only file system", "read-only filesystem"),
+                    ("sysctl: setting key: Invalid argument", "invalid argument"),
+                    ("sysctl: permission denied on key", "permission denied")):
+                with self.subTest(uid=uid, diagnostic=diagnostic):
+                    self.env["MOCK_UID"] = uid
+                    self.env["MOCK_SYSCTL_ERROR"] = diagnostic
+                    inotify.write_text("128\n")
+                    result = self._run_inotify()
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(category, result.stderr)
+                    self.assertNotIn(diagnostic, result.stderr)
+                    self.assertNotIn("passwordless sudo", result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertEqual(inotify.read_text().strip(), "128")
+
+    def test_inotify_sudo_non_auth_failure_has_no_auth_hint(self):
+        """Report a safe plugin-failure category, not an authorization hint."""
+        self.env["MOCK_SUDO_ERROR"] = "sudo: unable to initialize policy plugin"
+        inotify = self.directory / "max_user_instances"
+        inotify.write_text("128\n")
+        self.env["_INOTIFY_INSTANCES_FILE"] = str(inotify)
+        result = self._run_inotify()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("sudo policy plugin failure", result.stderr)
+        self.assertNotIn(self.env["MOCK_SUDO_ERROR"], result.stderr)
+        self.assertNotIn("passwordless sudo", result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(inotify.read_text().strip(), "128")
+        self.assertFalse(any(cmd.startswith("sysctl ") for cmd in self.commands()))
 
 
 if __name__ == "__main__":

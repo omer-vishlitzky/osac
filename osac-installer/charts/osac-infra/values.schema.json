@@ -40,6 +40,52 @@
         }
       }
     },
+    "metallb": {
+      "type": "object",
+      "description": "MetalLB LoadBalancer address pool for CaaS services",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Install MetalLB configuration and run the configure-metallb hook",
+          "default": false
+        },
+        "channel": {
+          "type": "string",
+          "description": "MetalLB operator subscription channel (osac-deps chart)",
+          "default": "stable"
+        },
+        "addresses": {
+          "type": "array",
+          "description": "MetalLB IPAddressPool spec.addresses entries (IPv4 CIDR, inclusive range such as 192.168.1.240-192.168.1.250, or a single address as a /32 such as 192.168.1.10/32). Single addresses ending in .0 or .255 cannot be allocated because avoidBuggyIPs is enabled.",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "default": ["192.168.100.240-192.168.100.250"]
+        },
+        "derivePoolFromNodeIP": {
+          "type": "boolean",
+          "description": "When true, the configure-metallb hook patches the pool to the first node InternalIP subnet using poolRangeStart and poolRangeEnd as host octets",
+          "default": false
+        },
+        "poolRangeStart": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255,
+          "description": "Last octet of the LoadBalancer range start when derivePoolFromNodeIP is true; must be less than poolRangeEnd",
+          "default": 240
+        },
+        "poolRangeEnd": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255,
+          "description": "Last octet of the LoadBalancer range end when derivePoolFromNodeIP is true; must be greater than poolRangeStart",
+          "default": 250
+        }
+      },
+      "additionalProperties": false
+    },
     "metal3": {
       "type": "object",
       "description": "Metal3/Ironic activation for the Bare Metal Fulfillment operator's Metal3 inventory backend",
@@ -83,6 +129,11 @@
             }
           },
           "additionalProperties": false
+        },
+        "mcpResourceURL": {
+          "type": "string",
+          "description": "Canonical MCP resource URL ending in /. When set, the bundled Keycloak scope hook configures the matching exchange client and synchronizes the installer-managed exchange secret.",
+          "default": ""
         }
       },
       "additionalProperties": true
@@ -141,12 +192,24 @@
         },
         "podSecurityContext": {
           "type": "object",
-          "description": "Pod-level securityContext for the OpenBao deployment. Defaults to {runAsNonRoot: true} with seccompProfile RuntimeDefault — no hardcoded UID, so OpenShift's restricted-v2 SCC can allocate from the namespace UID range. Any non-nil value here FULLY REPLACES the template default — partial overrides must include every key you want rendered.",
+          "description": "Pod-level securityContext for the OpenBao deployment. The chart default is {runAsNonRoot: true} with seccompProfile RuntimeDefault — no hardcoded UID, so OpenShift's restricted-v2 SCC can allocate from the namespace UID range. A profile override is merged with this chart default, so keys the override does not set (such as seccompProfile) keep their default values; the merged map replaces the template fallback, which applies only when podSecurityContext is empty. runAsUser 0 is rejected while runAsNonRoot is true (the default): the kubelet refuses to start a root container flagged non-root, so the combination fails only at provisioning.",
           "properties": {
             "runAsNonRoot": { "type": "boolean" },
-            "runAsUser": { "type": "integer" },
-            "runAsGroup": { "type": "integer" },
-            "fsGroup": { "type": "integer" }
+            "runAsUser": { "type": "integer", "minimum": 0 },
+            "runAsGroup": { "type": "integer", "minimum": 0 },
+            "fsGroup": { "type": "integer", "minimum": 0 }
+          },
+          "not": {
+            "allOf": [
+              {
+                "properties": { "runAsUser": { "const": 0 } },
+                "required": ["runAsUser"]
+              },
+              {
+                "properties": { "runAsNonRoot": { "const": true } },
+                "required": ["runAsNonRoot"]
+              }
+            ]
           }
         },
         "resources": {
@@ -245,6 +308,16 @@
               },
               "default": []
             },
+            "activeActive": {
+              "type": "boolean",
+              "description": "Allow up to 16 eligible IPv4 BGP paths; numbered uplinks require address and receive connected-subnet route metric 100.",
+              "default": false
+            },
+            "activeBackup": {
+              "type": "boolean",
+              "description": "Use each uplink's role to prefer active neighbors and prepend the node ASN on backup neighbors in the IPv4 unicast and L2VPN EVPN address families. Requires one active and at least one backup uplink per node.",
+              "default": false
+            },
             "waitForEstablished": {
               "type": "boolean",
               "description": "Fail installation unless every configured BGP session is Established.",
@@ -255,9 +328,42 @@
               "minimum": 60,
               "description": "Maximum wait for each BGP session to become Established.",
               "default": 900
+            },
+            "bfdProfile": {
+              "type": "string",
+              "description": "Optional FRR-K8s BFD profile name; empty disables BFD. Applied to every EVPN uplink peer and requires single-hop BFD to come up.",
+              "default": ""
+            },
+            "bfdReceiveInterval": {
+              "type": "integer",
+              "minimum": 10,
+              "maximum": 60000,
+              "description": "BFD receive interval in milliseconds.",
+              "default": 300
+            },
+            "bfdTransmitInterval": {
+              "type": "integer",
+              "minimum": 10,
+              "maximum": 60000,
+              "description": "BFD transmit interval in milliseconds.",
+              "default": 300
+            },
+            "bfdDetectMultiplier": {
+              "type": "integer",
+              "minimum": 2,
+              "maximum": 255,
+              "description": "BFD detection multiplier.",
+              "default": 3
             }
           },
-          "required": ["asn", "acceptPrefixes", "waitForEstablished", "timeoutSeconds"]
+          "required": ["asn", "acceptPrefixes", "waitForEstablished", "timeoutSeconds"],
+          "not": {
+            "required": ["activeActive", "activeBackup"],
+            "properties": {
+              "activeActive": {"const": true},
+              "activeBackup": {"const": true}
+            }
+          }
         },
         "nodes": {
           "type": "array",
@@ -304,14 +410,47 @@
                       "format": "ipv4",
                       "description": "Fabric leaf BGP peer IPv4 address."
                     },
+                    "unnumbered": {
+                      "type": "boolean",
+                      "description": "Use FRR's interface-based unnumbered BGP neighbor; omit address and peerAddress.",
+                      "default": false
+                    },
                     "peerASN": {
                       "type": "integer",
                       "minimum": 1,
                       "maximum": 4294967294,
                       "description": "Fabric leaf BGP ASN."
+                    },
+                    "role": {
+                      "type": "string",
+                      "enum": ["active", "backup"],
+                      "description": "Neighbor role for active-backup BGP; required when evpn.bgp.activeBackup is true."
                     }
                   },
-                  "required": ["interface", "peerAddress", "peerASN"]
+                  "required": ["interface", "peerASN"],
+                  "oneOf": [
+                    {
+                      "required": ["peerAddress"],
+                      "not": {
+                        "required": ["unnumbered"],
+                        "properties": {
+                          "unnumbered": {"const": true}
+                        }
+                      }
+                    },
+                    {
+                      "required": ["unnumbered"],
+                      "properties": {
+                        "unnumbered": {"const": true}
+                      },
+                      "not": {
+                        "anyOf": [
+                          {"required": ["address"]},
+                          {"required": ["peerAddress"]}
+                        ]
+                      }
+                    }
+                  ]
                 }
               }
             },

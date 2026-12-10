@@ -18,524 +18,728 @@ package controller
 
 import (
 	"context"
+	"errors"
 
+	"github.com/google/uuid"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/tools/events"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	"github.com/osac-project/osac/bare-metal-fulfillment-operator/api/v1alpha1"
 	opv1alpha1 "github.com/osac-project/osac/osac-operator/api/v1alpha1"
-	"github.com/osac-project/osac/osac-operator/pkg/provisioning"
 )
 
+type networkAttachmentCreateErrorClient struct {
+	client.Client
+	err   error
+	calls *int
+}
+
+func (c networkAttachmentCreateErrorClient) Create(
+	ctx context.Context, obj client.Object, opts ...client.CreateOption,
+) error {
+	if c.calls != nil {
+		(*c.calls)++
+	}
+	return c.err
+}
+
+// networkAttachmentReadRecorder records the keys of NetworkAttachment reads.
+type networkAttachmentReadRecorder struct {
+	client.Reader
+	keys *[]client.ObjectKey
+}
+
+func (r networkAttachmentReadRecorder) Get(
+	ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption,
+) error {
+	if _, ok := obj.(*opv1alpha1.NetworkAttachment); ok {
+		*r.keys = append(*r.keys, key)
+	}
+	return r.Reader.Get(ctx, key, obj, opts...)
+}
+
+// newTestNetworkAttachment returns the physical NetworkAttachment of interface
+// iface of the BareMetalInstance with API ID bmiID.
+func newTestNetworkAttachment(namespace, bmiID, iface string, finalizers ...string) *opv1alpha1.NetworkAttachment {
+	return &opv1alpha1.NetworkAttachment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       opv1alpha1.NetworkAttachmentName(opv1alpha1.NetworkAttachmentTargetBareMetalInstance, bmiID, iface),
+			Namespace:  namespace,
+			Finalizers: finalizers,
+		},
+		Spec: opv1alpha1.NetworkAttachmentSpec{
+			Target: opv1alpha1.NetworkAttachmentTarget{Kind: opv1alpha1.NetworkAttachmentTargetBareMetalInstance, ID: bmiID},
+			Subnet: "subnet-1",
+			Interface: opv1alpha1.NetworkAttachmentInterface{
+				Type: opv1alpha1.NetworkInterfacePhysical, Name: iface, MACAddress: "aa:bb:cc:dd:ee:ff",
+			},
+			SecurityGroups: []string{"sg-1"},
+		},
+	}
+}
+
+// setTestNetworkAttachmentReady marks a NetworkAttachment Ready and records jobs.
+func setTestNetworkAttachmentReady(ctx context.Context, na *opv1alpha1.NetworkAttachment, jobs ...opv1alpha1.NetworkJobStatus) {
+	meta.SetStatusCondition(&na.Status.Conditions, metav1.Condition{
+		Type: opv1alpha1.NetworkConditionReady, Status: metav1.ConditionTrue, Reason: "Succeeded",
+	})
+	na.Status.Jobs = jobs
+	ExpectWithOffset(1, k8sClient.Status().Update(ctx, na)).To(Succeed())
+}
+
 var _ = Describe("BareMetalInstance Networking", func() {
+	const namespace = "default"
+
 	var (
 		ctx        context.Context
 		reconciler *BareMetalInstanceReconciler
 		bmi        *v1alpha1.BareMetalInstance
+		bmiID      string
+		macs       map[string]string
+		macsErr    error
 	)
 
-	bmiWithAttachments := func(attachments []v1alpha1.BareMetalNetworkAttachment) *v1alpha1.BareMetalInstance {
+	newBMI := func(attachments []v1alpha1.BareMetalNetworkAttachment) *v1alpha1.BareMetalInstance {
 		return &v1alpha1.BareMetalInstance{
 			ObjectMeta: metav1.ObjectMeta{
 				GenerateName: "test-bmi-net-",
-				Namespace:    "default",
+				Namespace:    namespace,
+				Labels:       map[string]string{bareMetalInstanceIDLabel: bmiID},
+				Annotations:  map[string]string{tenantAnnotation: "tenant-1"},
 			},
 			Spec: v1alpha1.BareMetalInstanceSpec{
-				ExternalHostID: "host-123",
+				ExternalHostID:   "host-ns/host-123",
+				ExternalHostName: "host-123",
 				Selector: v1alpha1.HostSelectorSpec{
 					HostSelector: map[string]string{"test": "value"},
 				},
-				HostClass:          "openstack",
+				HostClass:          "metal3",
 				TemplateID:         "noop",
 				NetworkAttachments: attachments,
 			},
 		}
 	}
 
+	attachmentKey := func() client.ObjectKey {
+		return client.ObjectKey{
+			Namespace: namespace,
+			Name:      "baremetalinstance-" + bmiID + "-data-0",
+		}
+	}
+
+	getAttachment := func() (*opv1alpha1.NetworkAttachment, error) {
+		na := &opv1alpha1.NetworkAttachment{}
+		return na, k8sClient.Get(ctx, attachmentKey(), na)
+	}
+
+	removeAttachment := func() {
+		na := &opv1alpha1.NetworkAttachment{}
+		if err := k8sClient.Get(ctx, attachmentKey(), na); err != nil {
+			return
+		}
+		na.Finalizers = nil
+		_ = k8sClient.Update(ctx, na)
+		_ = k8sClient.Delete(ctx, na)
+	}
+
+	removeBMI := func() {
+		latest := &v1alpha1.BareMetalInstance{}
+		if k8sClient.Get(ctx, client.ObjectKeyFromObject(bmi), latest) == nil {
+			latest.Finalizers = nil
+			_ = k8sClient.Update(ctx, latest)
+			_ = k8sClient.Delete(ctx, latest)
+		}
+	}
+
+	attachments := []v1alpha1.BareMetalNetworkAttachment{{
+		SubnetRef: "subnet-1", Interface: "data-0", Primary: true, SecurityGroupRefs: []string{"sg-1"},
+	}}
+
 	BeforeEach(func() {
 		ctx = context.Background()
+		bmiID = uuid.NewString()
+		macs = map[string]string{"data-0": "AA-BB-CC-DD-EE-FF"}
+		macsErr = nil
+		reconciler = &BareMetalInstanceReconciler{
+			Client:    k8sClient,
+			APIReader: k8sClient,
+			Scheme:    k8sClient.Scheme(),
+			InventoryClient: &mockInventoryClient{
+				getHostLogicalPortMACsFunc: func(_ context.Context, _ string) (map[string]string, error) {
+					return macs, macsErr
+				},
+			},
+			NetworkingEnabled:             true,
+			ProvisionPollIntervalDuration: DefaultProvisionPollIntervalDuration,
+		}
+	})
+
+	AfterEach(func() {
+		removeAttachment()
+		removeBMI()
+	})
+
+	Describe("networkingRequested", func() {
+		It("returns false when no network attachments are configured", func() {
+			bmi = newBMI(nil)
+
+			Expect(reconciler.networkingRequested(bmi)).To(BeFalse())
+		})
+
+		It("returns true when network attachments are configured", func() {
+			bmi = newBMI(attachments)
+			reconciler.NetworkingEnabled = false
+
+			Expect(reconciler.networkingRequested(bmi)).To(BeTrue())
+		})
 	})
 
 	Describe("reconcileNetworking", func() {
-		Context("when no network attachments are configured", func() {
-			BeforeEach(func() {
-				bmi = bmiWithAttachments(nil)
-				Expect(k8sClient.Create(ctx, bmi)).To(Succeed())
-				reconciler = &BareMetalInstanceReconciler{
-					Client:             k8sClient,
-					Scheme:             k8sClient.Scheme(),
-					NetworkingProvider: &mockProvisioningProvider{},
-				}
-			})
+		It("skips when no network attachments are configured", func() {
+			bmi = newBMI(nil)
+			Expect(k8sClient.Create(ctx, bmi)).To(Succeed())
 
-			AfterEach(func() {
-				Expect(k8sClient.Delete(ctx, bmi)).To(Succeed())
-			})
+			result, err := reconciler.reconcileNetworking(ctx, bmi)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(BeZero())
 
-			It("should skip with condition set to True/Skipped", func() {
-				result, err := reconciler.reconcileNetworking(ctx, bmi)
-				Expect(err).NotTo(HaveOccurred())
-				Expect(result.RequeueAfter).To(BeZero())
-
-				cond := bmi.GetStatusCondition(v1alpha1.HostConditionNetworkAttachmentsReady)
-				Expect(cond).NotTo(BeNil())
-				Expect(cond.Status).To(Equal(metav1.ConditionTrue))
-				Expect(cond.Reason).To(Equal("Skipped"))
-			})
+			cond := bmi.GetStatusCondition(v1alpha1.HostConditionNetworkAttachmentsReady)
+			Expect(cond).NotTo(BeNil())
+			Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+			Expect(cond.Reason).To(Equal("Skipped"))
 		})
 
-		Context("when NetworkingProvider is nil", func() {
-			BeforeEach(func() {
-				bmi = bmiWithAttachments([]v1alpha1.BareMetalNetworkAttachment{
-					{SubnetRef: "subnet-1", Interface: "data-0", Primary: true},
-				})
-				Expect(k8sClient.Create(ctx, bmi)).To(Succeed())
-				reconciler = &BareMetalInstanceReconciler{
-					Client:             k8sClient,
-					Scheme:             k8sClient.Scheme(),
-					NetworkingProvider: nil,
-				}
-			})
+		It("retries a transient create error", func() {
+			bmi = newBMI(attachments)
+			Expect(k8sClient.Create(ctx, bmi)).To(Succeed())
+			_, err := reconciler.reconcileNetworking(ctx, bmi)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(controllerutil.ContainsFinalizer(bmi, BareMetalInstanceNetworkingFinalizer)).To(BeTrue())
 
-			AfterEach(func() {
-				Expect(k8sClient.Delete(ctx, bmi)).To(Succeed())
-			})
+			reconciler.Client = networkAttachmentCreateErrorClient{
+				Client: k8sClient,
+				err:    errors.New("create request timed out"),
+			}
+			_, err = reconciler.reconcileNetworking(ctx, bmi)
+			Expect(err).To(MatchError(ContainSubstring("create request timed out")))
+			Expect(networkAttachmentStatusFor(bmi, "subnet-1").MACAddress).To(Equal("aa:bb:cc:dd:ee:ff"))
 
-			It("should skip with condition set to True/Skipped", func() {
-				result, err := reconciler.reconcileNetworking(ctx, bmi)
-				Expect(err).NotTo(HaveOccurred())
-				Expect(result.RequeueAfter).To(BeZero())
-
-				cond := bmi.GetStatusCondition(v1alpha1.HostConditionNetworkAttachmentsReady)
-				Expect(cond).NotTo(BeNil())
-				Expect(cond.Status).To(Equal(metav1.ConditionTrue))
-				Expect(cond.Reason).To(Equal("Skipped"))
-			})
+			reconciler.Client = k8sClient
+			result, err := reconciler.reconcileNetworking(ctx, bmi)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+			Expect(bmi.GetStatusCondition(v1alpha1.HostConditionNetworkAttachmentsReady).Reason).
+				To(Equal(v1alpha1.HostConditionReasonProgressing))
+			Expect(bmi.GetStatusCondition(v1alpha1.HostConditionNetworkAttachmentsReady).Message).
+				To(Equal("Waiting for the network attachment"))
+			_, err = getAttachment()
+			Expect(err).NotTo(HaveOccurred())
 		})
 
-		Context("when network attachments are configured with a provider", func() {
-			var mockProvider *mockProvisioningProvider
+		It("adds the finalizer, then creates the physical NetworkAttachment once", func() {
+			bmi = newBMI(attachments)
+			Expect(k8sClient.Create(ctx, bmi)).To(Succeed())
 
-			BeforeEach(func() {
-				bmi = bmiWithAttachments([]v1alpha1.BareMetalNetworkAttachment{
-					{SubnetRef: "subnet-1", Interface: "data-0", Primary: true},
-				})
-				Expect(k8sClient.Create(ctx, bmi)).To(Succeed())
+			_, err := reconciler.reconcileNetworking(ctx, bmi)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(controllerutil.ContainsFinalizer(bmi, BareMetalInstanceNetworkingFinalizer)).To(BeTrue())
+			_, err = getAttachment()
+			Expect(apierrors.IsNotFound(err)).To(BeTrue(), "the finalizer is persisted before the NetworkAttachment exists")
 
-				mockProvider = &mockProvisioningProvider{}
-				reconciler = &BareMetalInstanceReconciler{
-					Client:                        k8sClient,
-					Scheme:                        k8sClient.Scheme(),
-					NetworkingProvider:            mockProvider,
-					ProvisionPollIntervalDuration: DefaultProvisionPollIntervalDuration,
+			result, err := reconciler.reconcileNetworking(ctx, bmi)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+			Expect(networkAttachmentStatusFor(bmi, "subnet-1").MACAddress).To(Equal("aa:bb:cc:dd:ee:ff"))
+
+			na, err := getAttachment()
+			Expect(err).NotTo(HaveOccurred(), "MAC lookup and Create happen in the same pass")
+			Expect(na.Finalizers).To(BeEmpty(), "BMF must not put its finalizer on the NetworkAttachment")
+			Expect(na.OwnerReferences).To(HaveLen(1))
+			Expect(na.OwnerReferences[0].UID).To(Equal(bmi.UID))
+			Expect(na.OwnerReferences[0].Controller).NotTo(BeNil())
+			Expect(*na.OwnerReferences[0].Controller).To(BeTrue())
+			Expect(na.Annotations).To(HaveKeyWithValue(tenantAnnotation, "tenant-1"))
+			Expect(na.Spec.Target).To(Equal(opv1alpha1.NetworkAttachmentTarget{
+				Kind: opv1alpha1.NetworkAttachmentTargetBareMetalInstance, ID: bmiID,
+			}))
+			Expect(na.Spec.Subnet).To(Equal("subnet-1"))
+			Expect(na.Spec.SecurityGroups).To(Equal([]string{"sg-1"}))
+			Expect(na.Spec.Interface).To(Equal(opv1alpha1.NetworkAttachmentInterface{
+				Type: opv1alpha1.NetworkInterfacePhysical, Name: "data-0", MACAddress: "aa:bb:cc:dd:ee:ff",
+			}))
+
+			cond := bmi.GetStatusCondition(v1alpha1.HostConditionNetworkAttachmentsReady)
+			Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+			Expect(cond.Reason).To(Equal(v1alpha1.HostConditionReasonProgressing))
+			Expect(cond.Message).To(Equal("Waiting for the network attachment"))
+
+			// A second reconcile finds the NetworkAttachment and does not recreate it.
+			macs = map[string]string{}
+			_, err = reconciler.reconcileNetworking(ctx, bmi)
+			Expect(err).NotTo(HaveOccurred())
+			cond = bmi.GetStatusCondition(v1alpha1.HostConditionNetworkAttachmentsReady)
+			Expect(cond.Reason).To(Equal(v1alpha1.HostConditionReasonProgressing))
+		})
+
+		It("fails the attachment when the inventory has no MAC for the interface", func() {
+			bmi = newBMI(attachments)
+			controllerutil.AddFinalizer(bmi, BareMetalInstanceNetworkingFinalizer)
+			Expect(k8sClient.Create(ctx, bmi)).To(Succeed())
+			macs = map[string]string{"data-1": "aa:bb:cc:dd:ee:01"}
+			unassignCalls := 0
+			reconciler.InventoryClient.(*mockInventoryClient).unassignHostFunc = func(
+				_ context.Context, _, _ string, _ []string,
+			) error {
+				unassignCalls++
+				return nil
+			}
+
+			result, err := reconciler.reconcileNetworking(ctx, bmi)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.IsZero()).To(BeTrue())
+
+			cond := bmi.GetStatusCondition(v1alpha1.HostConditionAllocated)
+			Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+			Expect(cond.Reason).To(Equal(v1alpha1.HostConditionReasonSelectedPortMACUnavailable))
+			Expect(cond.Message).To(ContainSubstring(`"data-0"`))
+			Expect(bmi.Status.Phase).To(Equal(v1alpha1.BareMetalInstancePhaseFailed))
+			Expect(bmi.Spec.ExternalHostID).To(Equal("host-ns/host-123"))
+			Expect(unassignCalls).To(BeZero())
+			_, err = getAttachment()
+			Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		})
+
+		It("treats a single attachment without primary as the primary one", func() {
+			bmi = newBMI([]v1alpha1.BareMetalNetworkAttachment{{
+				SubnetRef: "subnet-1", Interface: "data-0", SecurityGroupRefs: []string{"sg-1"},
+			}})
+			controllerutil.AddFinalizer(bmi, BareMetalInstanceNetworkingFinalizer)
+			Expect(k8sClient.Create(ctx, bmi)).To(Succeed())
+
+			_, err := reconciler.reconcileNetworking(ctx, bmi)
+			Expect(err).NotTo(HaveOccurred())
+			_, err = reconciler.reconcileNetworking(ctx, bmi)
+			Expect(err).NotTo(HaveOccurred())
+			_, err = reconciler.reconcileNetworking(ctx, bmi)
+			Expect(err).NotTo(HaveOccurred())
+			_, err = reconciler.reconcileNetworking(ctx, bmi)
+			Expect(err).NotTo(HaveOccurred())
+			na, err := getAttachment()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(na.Spec.Interface.Name).To(Equal("data-0"))
+		})
+
+		It("retries when the inventory backend fails", func() {
+			bmi = newBMI(attachments)
+			controllerutil.AddFinalizer(bmi, BareMetalInstanceNetworkingFinalizer)
+			Expect(k8sClient.Create(ctx, bmi)).To(Succeed())
+			macsErr = errors.New("netbox unavailable")
+
+			_, err := reconciler.reconcileNetworking(ctx, bmi)
+			Expect(err).To(MatchError(ContainSubstring("netbox unavailable")))
+			Expect(bmi.GetStatusCondition(v1alpha1.HostConditionNetworkAttachmentsReady)).To(BeNil())
+			_, err = getAttachment()
+			Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		})
+
+		It("fails the attachment when the BareMetalInstance has no tenant", func() {
+			bmi = newBMI(attachments)
+			delete(bmi.Annotations, tenantAnnotation)
+			controllerutil.AddFinalizer(bmi, BareMetalInstanceNetworkingFinalizer)
+			Expect(k8sClient.Create(ctx, bmi)).To(Succeed())
+
+			result, err := reconciler.reconcileNetworking(ctx, bmi)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.IsZero()).To(BeTrue())
+			cond := bmi.GetStatusCondition(v1alpha1.HostConditionNetworkAttachmentsReady)
+			Expect(cond.Reason).To(Equal(v1alpha1.HostConditionReasonTemplateFailed))
+			Expect(cond.Message).To(ContainSubstring(tenantAnnotation))
+			_, err = getAttachment()
+			Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		})
+
+		It("fails the attachment when the interface name is not a DNS label", func() {
+			bmi = newBMI([]v1alpha1.BareMetalNetworkAttachment{{SubnetRef: "subnet-1", Interface: "Data_0", Primary: true}})
+			controllerutil.AddFinalizer(bmi, BareMetalInstanceNetworkingFinalizer)
+			Expect(k8sClient.Create(ctx, bmi)).To(Succeed())
+
+			result, err := reconciler.reconcileNetworking(ctx, bmi)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.IsZero()).To(BeTrue())
+			cond := bmi.GetStatusCondition(v1alpha1.HostConditionNetworkAttachmentsReady)
+			Expect(cond.Reason).To(Equal(v1alpha1.HostConditionReasonTemplateFailed))
+			Expect(cond.Message).To(ContainSubstring(`"Data_0"`))
+		})
+
+		It("mirrors a Ready NetworkAttachment", func() {
+			bmi = newBMI(attachments)
+			controllerutil.AddFinalizer(bmi, BareMetalInstanceNetworkingFinalizer)
+			Expect(k8sClient.Create(ctx, bmi)).To(Succeed())
+			na := newTestNetworkAttachment(namespace, bmiID, "data-0", BareMetalInstanceNetworkingFinalizer)
+			Expect(k8sClient.Create(ctx, na)).To(Succeed())
+			setTestNetworkAttachmentReady(ctx, na)
+			recorder := events.NewFakeRecorder(1)
+			reconciler.EventRecorder = recorder
+
+			result, err := reconciler.reconcileNetworking(ctx, bmi)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.IsZero()).To(BeTrue())
+
+			cond := bmi.GetStatusCondition(v1alpha1.HostConditionNetworkAttachmentsReady)
+			Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+			Expect(<-recorder.Events).To(ContainSubstring("Normal NetworkAttached Network attachment is ready"))
+		})
+
+		It("fails when the NetworkAttachment failed", func() {
+			bmi = newBMI(attachments)
+			controllerutil.AddFinalizer(bmi, BareMetalInstanceNetworkingFinalizer)
+			Expect(k8sClient.Create(ctx, bmi)).To(Succeed())
+			na := newTestNetworkAttachment(namespace, bmiID, "data-0", BareMetalInstanceNetworkingFinalizer)
+			Expect(k8sClient.Create(ctx, na)).To(Succeed())
+			meta.SetStatusCondition(&na.Status.Conditions, metav1.Condition{
+				Type: opv1alpha1.NetworkConditionReady, Status: metav1.ConditionFalse,
+				Reason: opv1alpha1.ReasonFailed, Message: "no free port",
+			})
+			Expect(k8sClient.Status().Update(ctx, na)).To(Succeed())
+			recorder := events.NewFakeRecorder(1)
+			reconciler.EventRecorder = recorder
+
+			result, err := reconciler.reconcileNetworking(ctx, bmi)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.IsZero()).To(BeTrue())
+
+			cond := bmi.GetStatusCondition(v1alpha1.HostConditionNetworkAttachmentsReady)
+			Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+			Expect(cond.Reason).To(Equal(v1alpha1.HostConditionReasonNetworkAttachmentFailed))
+			Expect(cond.Message).To(Equal("no free port"))
+			Expect(<-recorder.Events).To(ContainSubstring("Warning NetworkAttachmentFailed no free port"))
+		})
+
+	})
+
+	Describe("getNetworkAttachmentForDeletion", func() {
+		var reads []client.ObjectKey
+
+		BeforeEach(func() {
+			reads = nil
+			reconciler.APIReader = networkAttachmentReadRecorder{Reader: k8sClient, keys: &reads}
+		})
+
+		It("reads the current attachment key", func() {
+			bmi = newBMI(attachments)
+			controllerutil.AddFinalizer(bmi, BareMetalInstanceNetworkingFinalizer)
+			current := newTestNetworkAttachment(namespace, bmiID, "data-0")
+			Expect(k8sClient.Create(ctx, current)).To(Succeed())
+
+			observed, err := reconciler.getNetworkAttachmentForDeletion(ctx, bmi)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(client.ObjectKeyFromObject(observed)).To(Equal(attachmentKey()))
+			Expect(reads).To(Equal([]client.ObjectKey{attachmentKey()}))
+		})
+
+		DescribeTable("does not read when BMF owns no network cleanup",
+			func(finalizer bool, requested []v1alpha1.BareMetalNetworkAttachment) {
+				bmi = newBMI(requested)
+				if finalizer {
+					controllerutil.AddFinalizer(bmi, BareMetalInstanceNetworkingFinalizer)
 				}
-			})
+				na := newTestNetworkAttachment(namespace, bmiID, "data-0")
+				Expect(k8sClient.Create(ctx, na)).To(Succeed())
 
-			AfterEach(func() {
-				Expect(k8sClient.Delete(ctx, bmi)).To(Succeed())
-			})
-
-			It("should add the networking finalizer", func() {
-				_, err := reconciler.reconcileNetworking(ctx, bmi)
+				observed, err := reconciler.getNetworkAttachmentForDeletion(ctx, bmi)
 				Expect(err).NotTo(HaveOccurred())
+				Expect(observed).To(BeNil())
+				Expect(reads).To(BeEmpty())
+			},
+			Entry("without the networking finalizer", false, attachments),
+			Entry("without requested attachments", true, nil),
+		)
 
-				fresh := &v1alpha1.BareMetalInstance{}
-				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(bmi), fresh)).To(Succeed())
-				Expect(controllerutil.ContainsFinalizer(fresh, BareMetalInstanceNetworkingFinalizer)).To(BeTrue())
-			})
+		It("reads owned attachments when networking provisioning is disabled", func() {
+			bmi = newBMI(attachments)
+			controllerutil.AddFinalizer(bmi, BareMetalInstanceNetworkingFinalizer)
+			reconciler.NetworkingEnabled = false
+			na := newTestNetworkAttachment(namespace, bmiID, "data-0")
+			Expect(k8sClient.Create(ctx, na)).To(Succeed())
 
-			It("should call the provisioning provider", func() {
-				provisionCalled := false
-				mockProvider.triggerProvisionFunc = func(_ context.Context, _ client.Object) (*provisioning.ProvisionResult, error) {
-					provisionCalled = true
-					return &provisioning.ProvisionResult{
-						JobID:        "job-1",
-						InitialState: opv1alpha1.JobStatePending,
-						Message:      "triggered",
-					}, nil
-				}
-				mockProvider.getProvisionStatusFunc = func(_ context.Context, _ client.Object, _ string) (provisioning.ProvisionStatus, error) {
-					return provisioning.ProvisionStatus{
-						JobID: "job-1",
-						State: opv1alpha1.JobStateSucceeded,
-					}, nil
-				}
-
-				// First call adds finalizer
-				_, err := reconciler.reconcileNetworking(ctx, bmi)
-				Expect(err).NotTo(HaveOccurred())
-
-				// Refetch after finalizer was added
-				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(bmi), bmi)).To(Succeed())
-
-				// Second call triggers provisioning
-				_, err = reconciler.reconcileNetworking(ctx, bmi)
-				Expect(err).NotTo(HaveOccurred())
-				Expect(provisionCalled).To(BeTrue())
-			})
-
-			It("should set NetworkAttachmentsReady to True on success", func() {
-				mockProvider.triggerProvisionFunc = func(_ context.Context, _ client.Object) (*provisioning.ProvisionResult, error) {
-					return &provisioning.ProvisionResult{
-						JobID:        "job-1",
-						InitialState: opv1alpha1.JobStatePending,
-					}, nil
-				}
-				mockProvider.getProvisionStatusFunc = func(_ context.Context, _ client.Object, _ string) (provisioning.ProvisionStatus, error) {
-					return provisioning.ProvisionStatus{
-						JobID: "job-1",
-						State: opv1alpha1.JobStateSucceeded,
-					}, nil
-				}
-
-				// Reconcile until complete (finalizer add → trigger → poll+callback)
-				// The OnSuccess callback sets the condition in-memory; the outer
-				// Reconcile loop would persist it. We check in-memory after each call.
-				var foundCond *metav1.Condition
-				for range 10 {
-					_, _ = reconciler.reconcileNetworking(ctx, bmi)
-					foundCond = bmi.GetStatusCondition(v1alpha1.HostConditionNetworkAttachmentsReady)
-					if foundCond != nil && foundCond.Status == metav1.ConditionTrue {
-						break
-					}
-					// Persist status so the next call sees the jobs
-					_ = k8sClient.Status().Update(ctx, bmi)
-					Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(bmi), bmi)).To(Succeed())
-				}
-
-				Expect(foundCond).NotTo(BeNil())
-				Expect(foundCond.Status).To(Equal(metav1.ConditionTrue))
-				Expect(foundCond.Reason).To(Equal("Succeeded"))
-			})
-
-			It("should set NetworkAttachmentsReady to False on failure", func() {
-				mockProvider.triggerProvisionFunc = func(_ context.Context, _ client.Object) (*provisioning.ProvisionResult, error) {
-					return &provisioning.ProvisionResult{
-						JobID:        "job-1",
-						InitialState: opv1alpha1.JobStatePending,
-					}, nil
-				}
-				mockProvider.getProvisionStatusFunc = func(_ context.Context, _ client.Object, _ string) (provisioning.ProvisionStatus, error) {
-					return provisioning.ProvisionStatus{
-						JobID:   "job-1",
-						State:   opv1alpha1.JobStateFailed,
-						Message: "network configuration failed",
-					}, nil
-				}
-
-				var foundCond *metav1.Condition
-				for range 10 {
-					_, _ = reconciler.reconcileNetworking(ctx, bmi)
-					foundCond = bmi.GetStatusCondition(v1alpha1.HostConditionNetworkAttachmentsReady)
-					if foundCond != nil && foundCond.Reason == v1alpha1.HostConditionReasonTemplateFailed {
-						break
-					}
-					_ = k8sClient.Status().Update(ctx, bmi)
-					Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(bmi), bmi)).To(Succeed())
-				}
-
-				Expect(foundCond).NotTo(BeNil())
-				Expect(foundCond.Status).To(Equal(metav1.ConditionFalse))
-				Expect(foundCond.Reason).To(Equal(v1alpha1.HostConditionReasonTemplateFailed))
-			})
-
-			It("should track networking jobs in status", func() {
-				mockProvider.triggerProvisionFunc = func(_ context.Context, _ client.Object) (*provisioning.ProvisionResult, error) {
-					return &provisioning.ProvisionResult{
-						JobID:        "net-job-1",
-						InitialState: opv1alpha1.JobStatePending,
-					}, nil
-				}
-				mockProvider.getProvisionStatusFunc = func(_ context.Context, _ client.Object, _ string) (provisioning.ProvisionStatus, error) {
-					return provisioning.ProvisionStatus{
-						JobID: "net-job-1",
-						State: opv1alpha1.JobStateSucceeded,
-					}, nil
-				}
-
-				// Reconcile multiple times to trigger and poll
-				for range 5 {
-					_, _ = reconciler.reconcileNetworking(ctx, bmi)
-					_ = k8sClient.Status().Update(ctx, bmi)
-					Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(bmi), bmi)).To(Succeed())
-				}
-
-				Expect(bmi.Status.NetworkingJobs).NotTo(BeEmpty())
-				Expect(bmi.Status.NetworkingJobs[0].JobID).To(Equal("net-job-1"))
-			})
+			observed, err := reconciler.getNetworkAttachmentForDeletion(ctx, bmi)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(client.ObjectKeyFromObject(observed)).To(Equal(attachmentKey()))
+			Expect(reads).To(Equal([]client.ObjectKey{attachmentKey()}))
 		})
 	})
 
 	Describe("reconcileNetworkingDeletion", func() {
-		Context("when networking finalizer is not present", func() {
-			BeforeEach(func() {
-				bmi = bmiWithAttachments(nil)
-				Expect(k8sClient.Create(ctx, bmi)).To(Succeed())
-				reconciler = &BareMetalInstanceReconciler{
-					Client: k8sClient,
-					Scheme: k8sClient.Scheme(),
-				}
-			})
+		// Observe once and reuse that result for cleanup, as handleDeletion does.
+		deletionPass := func() (ctrl.Result, bool, error) {
+			observed, err := reconciler.getNetworkAttachmentForDeletion(ctx, bmi)
+			if err != nil {
+				return ctrl.Result{}, false, err
+			}
+			return reconciler.reconcileNetworkingDeletion(ctx, bmi, observed)
+		}
 
-			AfterEach(func() {
-				Expect(k8sClient.Delete(ctx, bmi)).To(Succeed())
-			})
+		It("deletes the NetworkAttachment and waits for the networking controller", func() {
+			bmi = newBMI(attachments)
+			controllerutil.AddFinalizer(bmi, BareMetalInstanceNetworkingFinalizer)
+			Expect(k8sClient.Create(ctx, bmi)).To(Succeed())
+			na := newTestNetworkAttachment(namespace, bmiID, "data-0", "osac.openshift.io/networkattachment")
+			Expect(k8sClient.Create(ctx, na)).To(Succeed())
+			naKey := client.ObjectKeyFromObject(na)
 
-			It("should return done=true immediately", func() {
-				_, done, err := reconciler.reconcileNetworkingDeletion(ctx, bmi)
-				Expect(err).NotTo(HaveOccurred())
-				Expect(done).To(BeTrue())
-			})
+			// Delete the observed attachment on this pass.
+			result, done, err := deletionPass()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(done).To(BeFalse())
+			Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+			Expect(bmi.GetStatusCondition(v1alpha1.HostConditionNetworkAttachmentsReady).Reason).
+				To(Equal(v1alpha1.HostConditionReasonNetworkDetaching))
+			na = &opv1alpha1.NetworkAttachment{}
+			err = k8sClient.Get(ctx, naKey, na)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(na.DeletionTimestamp).NotTo(BeNil())
+
+			// While the networking controller holds its finalizer, BMI ownership stays.
+			_, done, err = deletionPass()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(done).To(BeFalse())
+			Expect(controllerutil.ContainsFinalizer(bmi, BareMetalInstanceNetworkingFinalizer)).To(BeTrue())
+
+			// The networking controller finishes and removes its finalizer.
+			na = &opv1alpha1.NetworkAttachment{}
+			Expect(k8sClient.Get(ctx, naKey, na)).To(Succeed())
+			controllerutil.RemoveFinalizer(na, "osac.openshift.io/networkattachment")
+			Expect(k8sClient.Update(ctx, na)).To(Succeed())
+
+			_, done, err = deletionPass()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(done).To(BeTrue(), "NotFound finishes BMI network ownership")
+			Expect(controllerutil.ContainsFinalizer(bmi, BareMetalInstanceNetworkingFinalizer)).To(BeFalse())
 		})
 
-		Context("when networking finalizer is present but provider is nil", func() {
-			BeforeEach(func() {
-				bmi = bmiWithAttachments(nil)
-				controllerutil.AddFinalizer(bmi, BareMetalInstanceNetworkingFinalizer)
-				Expect(k8sClient.Create(ctx, bmi)).To(Succeed())
-				reconciler = &BareMetalInstanceReconciler{
-					Client:             k8sClient,
-					Scheme:             k8sClient.Scheme(),
-					NetworkingProvider: nil,
-				}
-			})
+		It("strips a legacy BMF finalizer from a terminating NetworkAttachment", func() {
+			bmi = newBMI(attachments)
+			controllerutil.AddFinalizer(bmi, BareMetalInstanceNetworkingFinalizer)
+			Expect(k8sClient.Create(ctx, bmi)).To(Succeed())
+			na := newTestNetworkAttachment(namespace, bmiID, "data-0", BareMetalInstanceNetworkingFinalizer)
+			Expect(k8sClient.Create(ctx, na)).To(Succeed())
+			naKey := client.ObjectKeyFromObject(na)
+			Expect(k8sClient.Delete(ctx, na)).To(Succeed())
+			setNetworkAttachmentsReady(bmi, metav1.ConditionTrue, "Succeeded", "Network attachment is ready")
 
-			AfterEach(func() {
-				_ = k8sClient.Delete(ctx, bmi)
-			})
+			result, done, err := deletionPass()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(done).To(BeFalse())
+			Expect(result.RequeueAfter).To(Equal(networkRetryInterval))
+			Expect(bmi.GetStatusCondition(v1alpha1.HostConditionNetworkAttachmentsReady).Reason).
+				To(Equal(v1alpha1.HostConditionReasonNetworkDetaching))
 
-			It("should remove finalizer and return done=true", func() {
-				_, done, err := reconciler.reconcileNetworkingDeletion(ctx, bmi)
-				Expect(err).NotTo(HaveOccurred())
-				Expect(done).To(BeTrue())
-
-				fresh := &v1alpha1.BareMetalInstance{}
-				Expect(k8sClient.Get(ctx, types.NamespacedName{Name: bmi.Name, Namespace: bmi.Namespace}, fresh)).To(Succeed())
-				Expect(controllerutil.ContainsFinalizer(fresh, BareMetalInstanceNetworkingFinalizer)).To(BeFalse())
-			})
+			_, done, err = deletionPass()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(done).To(BeTrue())
+			Expect(controllerutil.ContainsFinalizer(bmi, BareMetalInstanceNetworkingFinalizer)).To(BeFalse())
+			na = &opv1alpha1.NetworkAttachment{}
+			Expect(apierrors.IsNotFound(k8sClient.Get(ctx, naKey, na))).To(BeTrue())
 		})
 
-		Context("when networking finalizer is present with provider", func() {
-			var mockProvider *mockProvisioningProvider
+		It("completes at once when no NetworkAttachment exists", func() {
+			bmi = newBMI(attachments)
+			controllerutil.AddFinalizer(bmi, BareMetalInstanceNetworkingFinalizer)
+			Expect(k8sClient.Create(ctx, bmi)).To(Succeed())
 
-			BeforeEach(func() {
-				bmi = bmiWithAttachments([]v1alpha1.BareMetalNetworkAttachment{
-					{SubnetRef: "subnet-1", Interface: "data-0", Primary: true},
-				})
-				controllerutil.AddFinalizer(bmi, BareMetalInstanceNetworkingFinalizer)
-				Expect(k8sClient.Create(ctx, bmi)).To(Succeed())
+			_, done, err := deletionPass()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(done).To(BeTrue())
+			Expect(controllerutil.ContainsFinalizer(bmi, BareMetalInstanceNetworkingFinalizer)).To(BeFalse())
+		})
 
-				mockProvider = &mockProvisioningProvider{}
-				reconciler = &BareMetalInstanceReconciler{
-					Client:                        k8sClient,
-					Scheme:                        k8sClient.Scheme(),
-					NetworkingProvider:            mockProvider,
-					ProvisionPollIntervalDuration: DefaultProvisionPollIntervalDuration,
-				}
-			})
+		It("is done when the networking finalizer is absent", func() {
+			bmi = newBMI(attachments)
+			Expect(k8sClient.Create(ctx, bmi)).To(Succeed())
 
-			AfterEach(func() {
-				_ = k8sClient.Delete(ctx, bmi)
-			})
+			_, done, err := deletionPass()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(done).To(BeTrue())
+		})
 
-			It("should remove finalizer after deprovisioning completes", func() {
-				mockProvider.triggerDeprovisionFunc = func(_ context.Context, _ client.Object, _ []opv1alpha1.JobStatus) (*provisioning.DeprovisionResult, error) {
-					return &provisioning.DeprovisionResult{
-						Action: provisioning.DeprovisionTriggered,
-						JobID:  "deprov-1",
-					}, nil
-				}
-				mockProvider.getDeprovisionStatusFunc = func(_ context.Context, _ client.Object, _ string) (provisioning.ProvisionStatus, error) {
-					return provisioning.ProvisionStatus{
-						JobID: "deprov-1",
-						State: opv1alpha1.JobStateSucceeded,
-					}, nil
-				}
+		It("releases ownership when Create timed out and the attachment is absent", func() {
+			bmi = newBMI(attachments)
+			controllerutil.AddFinalizer(bmi, BareMetalInstanceNetworkingFinalizer)
+			Expect(k8sClient.Create(ctx, bmi)).To(Succeed())
+			bmi.Status.NetworkAttachmentStatuses = []v1alpha1.BareMetalNetworkAttachmentStatus{{
+				SubnetRef: "subnet-1", Interface: "data-0", MACAddress: "aa:bb:cc:dd:ee:ff",
+			}}
 
-				var done bool
-				for range 10 {
-					var err error
-					_, done, err = reconciler.reconcileNetworkingDeletion(ctx, bmi)
-					Expect(err).NotTo(HaveOccurred())
-					if done {
-						break
-					}
-					_ = k8sClient.Status().Update(ctx, bmi)
-					Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(bmi), bmi)).To(Succeed())
-				}
-				Expect(done).To(BeTrue())
+			createCalls := 0
+			reconciler.Client = networkAttachmentCreateErrorClient{
+				Client: k8sClient, err: errors.New("create request timed out"), calls: &createCalls,
+			}
+			_, err := reconciler.reconcileNetworkAttachmentCreation(ctx, bmi, &attachments[0], attachmentKey())
+			Expect(err).To(HaveOccurred())
+			Expect(createCalls).To(Equal(1))
 
-				fresh := &v1alpha1.BareMetalInstance{}
-				Expect(k8sClient.Get(ctx, types.NamespacedName{Name: bmi.Name, Namespace: bmi.Namespace}, fresh)).To(Succeed())
-				Expect(controllerutil.ContainsFinalizer(fresh, BareMetalInstanceNetworkingFinalizer)).To(BeFalse())
-			})
+			reconciler.Client = k8sClient
+			_, done, err := deletionPass()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(done).To(BeTrue(), "NotFound finishes network ownership; orphans are cleaned up later")
+			Expect(createCalls).To(Equal(1), "deletion must not retry Create")
+			Expect(controllerutil.ContainsFinalizer(bmi, BareMetalInstanceNetworkingFinalizer)).To(BeFalse())
+		})
+
+		It("releases ownership after a definitive create rejection", func() {
+			bmi = newBMI(attachments)
+			controllerutil.AddFinalizer(bmi, BareMetalInstanceNetworkingFinalizer)
+			Expect(k8sClient.Create(ctx, bmi)).To(Succeed())
+			bmi.Status.NetworkAttachmentStatuses = []v1alpha1.BareMetalNetworkAttachmentStatus{{
+				SubnetRef: "subnet-1", Interface: "data-0", MACAddress: "aa:bb:cc:dd:ee:ff",
+			}}
+			createCalls := 0
+			reconciler.Client = networkAttachmentCreateErrorClient{
+				Client: k8sClient,
+				err:    apierrors.NewBadRequest("malformed NetworkAttachment"),
+				calls:  &createCalls,
+			}
+
+			for range 3 {
+				_, err := reconciler.reconcileNetworkAttachmentCreation(ctx, bmi, &attachments[0], attachmentKey())
+				Expect(err).NotTo(HaveOccurred())
+			}
+			cond := bmi.GetStatusCondition(v1alpha1.HostConditionNetworkAttachmentsReady)
+			Expect(cond.Reason).To(Equal(v1alpha1.HostConditionReasonNetworkAttachmentFailed))
+			Expect(cond.Message).To(Equal(networkAttachmentCreateRejectedMessage))
+			Expect(cond.ObservedGeneration).To(Equal(bmi.Generation))
+
+			_, err := reconciler.reconcileNetworkAttachmentCreation(ctx, bmi, &attachments[0], attachmentKey())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(createCalls).To(Equal(1), "a rejected request is not retried for the same BMI generation")
+
+			reconciler.Client = k8sClient
+			_, done, err := deletionPass()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(done).To(BeTrue())
+			Expect(controllerutil.ContainsFinalizer(bmi, BareMetalInstanceNetworkingFinalizer)).To(BeFalse())
+		})
+
+		It("retries create after Forbidden until authorization is restored", func() {
+			bmi = newBMI(attachments)
+			Expect(k8sClient.Create(ctx, bmi)).To(Succeed())
+			bmi.Status.NetworkAttachmentStatuses = []v1alpha1.BareMetalNetworkAttachmentStatus{{
+				SubnetRef: "subnet-1", Interface: "data-0", MACAddress: "aa:bb:cc:dd:ee:ff",
+			}}
+			createCalls := 0
+			reconciler.Client = networkAttachmentCreateErrorClient{
+				Client: k8sClient,
+				err:    apierrors.NewForbidden(schema.GroupResource{Resource: "networkattachments"}, "test", errors.New("denied")),
+				calls:  &createCalls,
+			}
+
+			result, err := reconciler.reconcileNetworkAttachmentCreation(ctx, bmi, &attachments[0], attachmentKey())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(networkRetryInterval))
+			cond := bmi.GetStatusCondition(v1alpha1.HostConditionNetworkAttachmentsReady)
+			Expect(cond.Reason).To(Equal(v1alpha1.HostConditionReasonProgressing))
+			Expect(cond.Message).To(ContainSubstring("authorization"))
+			Expect(createCalls).To(Equal(1))
+
+			result, err = reconciler.reconcileNetworkAttachmentCreation(ctx, bmi, &attachments[0], attachmentKey())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(networkRetryInterval))
+			Expect(createCalls).To(Equal(2), "authorization failures are retried without a generation bump")
+
+			reconciler.Client = k8sClient
+			result, err = reconciler.reconcileNetworkAttachmentCreation(ctx, bmi, &attachments[0], attachmentKey())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+			Expect(createCalls).To(Equal(2))
+			_, err = getAttachment()
+			Expect(err).NotTo(HaveOccurred())
+		})
+
+		It("completes delete when the tenant annotation is missing", func() {
+			bmi = newBMI(attachments)
+			delete(bmi.Annotations, tenantAnnotation)
+			controllerutil.AddFinalizer(bmi, BareMetalInstanceNetworkingFinalizer)
+			Expect(k8sClient.Create(ctx, bmi)).To(Succeed())
+			bmi.Status.NetworkAttachmentStatuses = []v1alpha1.BareMetalNetworkAttachmentStatus{{
+				SubnetRef: "subnet-1", Interface: "data-0", MACAddress: "aa:bb:cc:dd:ee:ff",
+			}}
+
+			result, err := reconciler.reconcileNetworkAttachmentCreation(ctx, bmi, &attachments[0], attachmentKey())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.IsZero()).To(BeTrue())
+			Expect(bmi.GetStatusCondition(v1alpha1.HostConditionNetworkAttachmentsReady).Reason).
+				To(Equal(v1alpha1.HostConditionReasonTemplateFailed))
+
+			_, done, err := deletionPass()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(done).To(BeTrue())
+			Expect(controllerutil.ContainsFinalizer(bmi, BareMetalInstanceNetworkingFinalizer)).To(BeFalse())
+		})
+
+		It("finishes network cleanup when a previously applied attachment is already gone", func() {
+			bmi = newBMI(attachments)
+			controllerutil.AddFinalizer(bmi, BareMetalInstanceNetworkingFinalizer)
+			Expect(k8sClient.Create(ctx, bmi)).To(Succeed())
+			setNetworkAttachmentsReady(bmi, metav1.ConditionTrue, "Succeeded", "Network attachment is ready")
+
+			_, done, err := reconciler.reconcileNetworkingDeletion(ctx, bmi, nil)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(done).To(BeTrue())
+			Expect(controllerutil.ContainsFinalizer(bmi, BareMetalInstanceNetworkingFinalizer)).To(BeFalse())
+		})
+
+		It("releases ownership when only the selected MAC is recorded", func() {
+			bmi = newBMI(attachments)
+			controllerutil.AddFinalizer(bmi, BareMetalInstanceNetworkingFinalizer)
+			Expect(k8sClient.Create(ctx, bmi)).To(Succeed())
+			bmi.Status.NetworkAttachmentStatuses = []v1alpha1.BareMetalNetworkAttachmentStatus{{
+				SubnetRef: "subnet-1", Interface: "data-0", MACAddress: "aa:bb:cc:dd:ee:ff",
+			}}
+
+			_, done, err := deletionPass()
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(done).To(BeTrue(), "MAC alone means Create was never sent")
+			Expect(controllerutil.ContainsFinalizer(bmi, BareMetalInstanceNetworkingFinalizer)).To(BeFalse())
+		})
+
+		It("releases ownership on NotFound even when Ready is still Progressing", func() {
+			bmi = newBMI(attachments)
+			controllerutil.AddFinalizer(bmi, BareMetalInstanceNetworkingFinalizer)
+			Expect(k8sClient.Create(ctx, bmi)).To(Succeed())
+			bmi.Status.NetworkAttachmentStatuses = []v1alpha1.BareMetalNetworkAttachmentStatus{{
+				SubnetRef: "subnet-1", Interface: "data-0", MACAddress: "aa:bb:cc:dd:ee:ff",
+			}}
+			setNetworkAttachmentsReady(bmi, metav1.ConditionFalse,
+				v1alpha1.HostConditionReasonProgressing, "Waiting for the network attachment")
+
+			_, done, err := reconciler.reconcileNetworkingDeletion(ctx, bmi, nil)
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(done).To(BeTrue(), "NotFound releases ownership without waiting on create visibility")
+			Expect(controllerutil.ContainsFinalizer(bmi, BareMetalInstanceNetworkingFinalizer)).To(BeFalse())
 		})
 	})
 })
 
-var _ = Describe("BareMetalInstance network/provision ordering", func() {
-	var (
-		ctx  context.Context
-		bmi  *v1alpha1.BareMetalInstance
-		prov *mockProvisioningProvider
-		net  *mockProvisioningProvider
-	)
-
-	BeforeEach(func() {
-		ctx = context.Background()
-		bmi = &v1alpha1.BareMetalInstance{
-			ObjectMeta: metav1.ObjectMeta{
-				GenerateName: "test-bmi-order-",
-				Namespace:    "default",
-			},
-			Spec: v1alpha1.BareMetalInstanceSpec{
-				ExternalHostID: "host-order-1",
-				Selector: v1alpha1.HostSelectorSpec{
-					HostSelector: map[string]string{"test": "value"},
-				},
-				HostClass: "openstack",
-				// Non-noop template so the provisioning branch is active.
-				TemplateID: "bm_provision",
-				NetworkAttachments: []v1alpha1.BareMetalNetworkAttachment{
-					{SubnetRef: "subnet-1", Interface: "eth9", Primary: true},
-				},
-			},
-		}
-		Expect(k8sClient.Create(ctx, bmi)).To(Succeed())
-
-		net = &mockProvisioningProvider{}
+var _ = Describe("normalizeMAC", func() {
+	It("accepts colon and dash separators in any case", func() {
+		Expect(normalizeMAC("AA:BB:CC:DD:EE:FF")).To(Equal("aa:bb:cc:dd:ee:ff"))
+		Expect(normalizeMAC("aa-bb-cc-dd-ee-ff")).To(Equal("aa:bb:cc:dd:ee:ff"))
 	})
 
-	AfterEach(func() {
-		Expect(k8sClient.Delete(ctx, bmi)).To(Succeed())
-	})
-
-	It("triggers provisioning and blocks networking until provision completes", func() {
-		provisionTriggered := false
-		networkingTriggered := false
-		prov = &mockProvisioningProvider{
-			triggerProvisionFunc: func(_ context.Context, _ client.Object) (*provisioning.ProvisionResult, error) {
-				provisionTriggered = true
-				return &provisioning.ProvisionResult{JobID: "prov-1", InitialState: opv1alpha1.JobStatePending}, nil
-			},
-			getProvisionStatusFunc: func(_ context.Context, _ client.Object, _ string) (provisioning.ProvisionStatus, error) {
-				return provisioning.ProvisionStatus{
-					JobID:   "prov-1",
-					State:   opv1alpha1.JobStateSucceeded,
-					Message: "Provisioning completed",
-				}, nil
-			},
+	It("rejects malformed addresses", func() {
+		for _, mac := range []string{"", "aa:bb:cc", "zz:bb:cc:dd:ee:ff", "aa:bb:cc:dd:ee:ff:00:11"} {
+			_, err := normalizeMAC(mac)
+			Expect(err).To(HaveOccurred(), mac)
 		}
-		net = &mockProvisioningProvider{
-			triggerProvisionFunc: func(_ context.Context, _ client.Object) (*provisioning.ProvisionResult, error) {
-				networkingTriggered = true
-				return &provisioning.ProvisionResult{JobID: "net-1", InitialState: opv1alpha1.JobStatePending}, nil
-			},
-		}
-		reconciler := &BareMetalInstanceReconciler{
-			Client:                        k8sClient,
-			Scheme:                        k8sClient.Scheme(),
-			NetworkingProvider:            net,
-			ProvisioningProvider:          prov,
-			ProvisionPollIntervalDuration: DefaultProvisionPollIntervalDuration,
-		}
-
-		// First pass triggers provisioning, NOT networking yet
-		_, err := reconciler.reconcileNetworkProvisionAndDiscovery(ctx, bmi)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(provisionTriggered).To(BeTrue(), "provisioning should be triggered first")
-		Expect(networkingTriggered).To(BeFalse(), "networking should NOT be triggered before provisioning completes")
-
-		// The key behavior is verified: provisioning runs first,
-		// and networking does NOT run before provisioning completes.
-		// This ensures the tenant never sees a half-built host.
-	})
-})
-
-var _ = Describe("BareMetalInstance networking CRD contract", func() {
-	var ctx context.Context
-
-	BeforeEach(func() {
-		ctx = context.Background()
-	})
-
-	It("rejects network attachment spec changes while keeping the persisted attachment unchanged", func() {
-		bmi := &v1alpha1.BareMetalInstance{
-			ObjectMeta: metav1.ObjectMeta{
-				GenerateName: "bmi-contract-",
-				Namespace:    "default",
-			},
-			Spec: v1alpha1.BareMetalInstanceSpec{
-				ExternalHostID: "host-contract-1",
-				Selector: v1alpha1.HostSelectorSpec{
-					HostSelector: map[string]string{"test": "value"},
-				},
-				TemplateID: "bm_provision",
-				NetworkAttachments: []v1alpha1.BareMetalNetworkAttachment{{
-					SubnetRef:         "subnet-a",
-					Interface:         "eth9",
-					Primary:           true,
-					SecurityGroupRefs: []string{"sg-a"},
-				}},
-			},
-		}
-		Expect(k8sClient.Create(ctx, bmi)).To(Succeed())
-		DeferCleanup(func() { _ = k8sClient.Delete(ctx, bmi) })
-
-		mutate := func(mutateFn func(*v1alpha1.BareMetalInstance)) error {
-			stored := &v1alpha1.BareMetalInstance{}
-			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(bmi), stored)).To(Succeed())
-			mutateFn(stored)
-			return k8sClient.Update(ctx, stored)
-		}
-
-		By("rejecting a changed subnet")
-		err := mutate(func(object *v1alpha1.BareMetalInstance) {
-			object.Spec.NetworkAttachments[0].SubnetRef = "subnet-b"
-		})
-		Expect(err).To(HaveOccurred())
-		Expect(apierrors.IsInvalid(err)).To(BeTrue())
-
-		By("rejecting a changed interface")
-		err = mutate(func(object *v1alpha1.BareMetalInstance) {
-			object.Spec.NetworkAttachments[0].Interface = "eth8"
-		})
-		Expect(err).To(HaveOccurred())
-		Expect(apierrors.IsInvalid(err)).To(BeTrue())
-
-		By("rejecting a changed primary designation")
-		err = mutate(func(object *v1alpha1.BareMetalInstance) {
-			object.Spec.NetworkAttachments[0].Primary = false
-		})
-		Expect(err).To(HaveOccurred())
-		Expect(apierrors.IsInvalid(err)).To(BeTrue())
-
-		By("rejecting an added attachment")
-		err = mutate(func(object *v1alpha1.BareMetalInstance) {
-			object.Spec.NetworkAttachments = append(object.Spec.NetworkAttachments,
-				v1alpha1.BareMetalNetworkAttachment{SubnetRef: "subnet-c"})
-		})
-		Expect(err).To(HaveOccurred())
-		Expect(apierrors.IsInvalid(err)).To(BeTrue())
-
-		By("keeping the persisted attachment unchanged")
-		stored := &v1alpha1.BareMetalInstance{}
-		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(bmi), stored)).To(Succeed())
-		Expect(stored.Spec.NetworkAttachments).To(HaveLen(1))
-		Expect(stored.Spec.NetworkAttachments[0].SubnetRef).To(Equal("subnet-a"))
-		Expect(stored.Spec.NetworkAttachments[0].Interface).To(Equal("eth9"))
-		Expect(stored.Spec.NetworkAttachments[0].Primary).To(BeTrue())
-		Expect(stored.Spec.NetworkAttachments[0].SecurityGroupRefs).To(Equal([]string{"sg-a"}))
-
-		By("allowing a metadata update")
-		err = mutate(func(object *v1alpha1.BareMetalInstance) {
-			object.SetLabels(map[string]string{"contract-test": "allowed"})
-		})
-		Expect(err).ToNot(HaveOccurred())
 	})
 })

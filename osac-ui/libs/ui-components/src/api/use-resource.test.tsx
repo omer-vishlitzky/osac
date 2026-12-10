@@ -1,14 +1,27 @@
-import React, { type ReactNode, createElement } from 'react';
+import React, { type ReactNode, createElement, useState } from 'react';
+import { initReactI18next } from 'react-i18next';
 import { create } from '@bufbuild/protobuf';
-import { type Transport, createRouterTransport } from '@connectrpc/connect';
+import {
+  Code,
+  ConnectError,
+  type Interceptor,
+  type Transport,
+  createRouterTransport,
+} from '@connectrpc/connect';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, renderHook, waitFor } from '@testing-library/react';
+import i18n from 'i18next';
 import { describe, expect, it, vi } from 'vitest';
 
-import { IdentityProviderSchema, IdentityProviders } from '@osac/types';
+import {
+  ComputeInstances,
+  type ComputeInstancesUpdateRequest,
+  IdentityProviderSchema,
+  IdentityProviders,
+} from '@osac/types';
 import { TenantSchema, Tenants } from '@osac/types/private';
 
-import { ApiProvider } from './api-context';
+import { ApiProvider, connectErrorInterceptor } from './api-context';
 import {
   useCreateResource,
   useDeleteResource,
@@ -18,6 +31,15 @@ import {
   useUpdateResource,
 } from './use-resource';
 import { createMockConnectTransport } from '../test-utils/createMockConnectTransport';
+import { UnauthorizedError, unauthenticatedEvent } from '../utils/unauthorizedError';
+
+i18n.use(initReactI18next).init({
+  initImmediate: false,
+  lng: 'en',
+  fallbackLng: 'en',
+  resources: { en: { translation: {} } },
+  interpolation: { escapeValue: false },
+});
 
 const makeTenant = (id: string) =>
   create(TenantSchema, {
@@ -55,6 +77,44 @@ describe('resource queries', () => {
 
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
     expect(result.current.data?.items.map((tenant) => tenant.id)).toEqual(['tenant-1', 'tenant-2']);
+  });
+
+  it('keeps selected list items visible while a changed filter loads', async () => {
+    let releaseNext: (() => void) | undefined;
+    const nextGate = new Promise<void>((resolve) => {
+      releaseNext = resolve;
+    });
+    const transport = createRouterTransport((router) => {
+      router.service(Tenants, {
+        list: async ({ filter }) => {
+          if (filter === 'next') {
+            await nextGate;
+          }
+          const tenant = makeTenant(filter === 'next' ? 'next' : 'first');
+          return { items: [tenant], size: 1, total: 1 };
+        },
+      });
+    });
+    const { wrapper } = makeWrapper(transport);
+    const { result } = renderHook(
+      () => {
+        const [filter, setFilter] = useState('first');
+        return {
+          query: useListResource(Tenants, { filter }, {}),
+          setFilter,
+        };
+      },
+      { wrapper },
+    );
+
+    await waitFor(() => expect(result.current.query.data?.items[0]?.id).toBe('first'));
+    act(() => result.current.setFilter('next'));
+
+    await waitFor(() => expect(result.current.query.isPlaceholderData).toBe(true));
+    expect(result.current.query.data?.items[0]?.id).toBe('first');
+
+    act(() => releaseNext?.());
+    await waitFor(() => expect(result.current.query.data?.items[0]?.id).toBe('next'));
   });
 
   it('fetches every page only when requested and keeps normal list queries separate', async () => {
@@ -116,9 +176,36 @@ describe('resource queries', () => {
     });
 
     await waitFor(() => expect(result.current.all.isSuccess).toBe(true));
-    expect(result.current.all.data?.map(({ id }) => id)).toEqual(tenants.map(({ id }) => id));
+    expect(result.current.all.data?.items.map(({ id }) => id)).toEqual(tenants.map(({ id }) => id));
     expect(result.current.normal.data?.items).toHaveLength(25);
     expect(queryClient.getQueryCache().findAll({ queryKey: [Tenants.typeName] })).toHaveLength(2);
+  });
+
+  it('waits to fetch every page until enabled', async () => {
+    const tenant = makeTenant('tenant-1');
+    let calls = 0;
+    const transport = createRouterTransport((router) => {
+      router.service(Tenants, {
+        list: () => {
+          calls += 1;
+          return { items: [tenant], size: 1, total: 1 };
+        },
+      });
+    });
+    const { wrapper } = makeWrapper(transport);
+    const { result, rerender } = renderHook(
+      ({ enabled }) => useListAllResources(Tenants, undefined, { enabled }),
+      { initialProps: { enabled: false }, wrapper },
+    );
+
+    expect(result.current.fetchStatus).toBe('idle');
+    expect(calls).toBe(0);
+
+    rerender({ enabled: true });
+    await waitFor(() =>
+      expect(result.current.data?.items.map(({ id }) => id)).toEqual(['tenant-1']),
+    );
+    expect(calls).toBe(1);
   });
 
   it('cancels an in-flight fetch-all page when its query is unobserved', async () => {
@@ -172,6 +259,63 @@ describe('resource queries', () => {
 });
 
 describe('resource mutations', () => {
+  it('sends an allowed narrow workload update with its exact mask', async () => {
+    let received: ComputeInstancesUpdateRequest | undefined;
+    const transport = createRouterTransport((router) => {
+      router.service(ComputeInstances, {
+        update: (request) => {
+          received = request;
+          return { object: request.object };
+        },
+      });
+    });
+    const onSuccess = vi.fn();
+    const { wrapper, queryClient } = makeWrapper(transport);
+    const listKey = [ComputeInstances.typeName, 'list', {}] as const;
+    queryClient.setQueryData(listKey, { items: [] });
+    const { result } = renderHook(() => useUpdateResource(ComputeInstances, { onSuccess }), {
+      wrapper,
+    });
+
+    const response = await result.current.mutateAsync({
+      object: { id: 'vm-1', spec: { instanceType: { id: 'standard-4-8' } } },
+      updateMask: { paths: ['spec.instance_type'] },
+    });
+
+    expect(response.object?.id).toBe('vm-1');
+    expect(received?.object?.spec?.instanceType?.id).toBe('standard-4-8');
+    expect(received?.updateMask?.paths).toEqual(['spec.instance_type']);
+    expect(queryClient.getQueryState(listKey)?.isInvalidated).toBe(true);
+    expect(onSuccess).toHaveBeenCalled();
+  });
+
+  it.each([
+    [Code.Unauthenticated, UnauthorizedError, 1],
+    [Code.PermissionDenied, ConnectError, 0],
+  ] as const)(
+    'signals reauthentication only for unauthenticated responses (code %s)',
+    async (code, expectedError, events) => {
+      const listener = vi.fn();
+      window.addEventListener(unauthenticatedEvent, listener);
+      try {
+        const terminal = vi.fn(() => Promise.reject(new ConnectError('request rejected', code)));
+        const chained = connectErrorInterceptor(
+          terminal as unknown as Parameters<Interceptor>[0],
+        ) as unknown as (request: unknown) => Promise<unknown>;
+
+        await expect(
+          chained({
+            service: { typeName: ComputeInstances.typeName },
+            method: { name: 'Update' },
+          }),
+        ).rejects.toBeInstanceOf(expectedError);
+        expect(listener).toHaveBeenCalledTimes(events);
+      } finally {
+        window.removeEventListener(unauthenticatedEvent, listener);
+      }
+    },
+  );
+
   it('calls create, update, and delete and invalidates every query for the service', async () => {
     const transport = createMockConnectTransport();
     const { wrapper, queryClient } = makeWrapper(transport);
@@ -199,5 +343,22 @@ describe('resource mutations', () => {
     expect(result.current.create.data?.object?.id).toBe('created');
     expect(result.current.update.data?.object?.id).toBe('updated');
     expect(result.current.delete.isSuccess).toBe(true);
+  });
+
+  it('invalidates other services named by the mutation', async () => {
+    const transport = createMockConnectTransport();
+    const { wrapper, queryClient } = makeWrapper(transport);
+    const tenantKey = [Tenants.typeName, 'list', {}] as const;
+    queryClient.setQueryData(tenantKey, { items: [] });
+    const { result } = renderHook(
+      () => useUpdateResource(IdentityProviders, { invalidate: [Tenants] }),
+      { wrapper },
+    );
+
+    await act(async () => {
+      await result.current.mutateAsync({ object: makeIdentityProvider('updated') });
+    });
+
+    expect(queryClient.getQueryState(tenantKey)?.isInvalidated).toBe(true);
   });
 });

@@ -1,9 +1,9 @@
 # Codewalk: request lifecycle
 
-This document explains three things that are not obvious from reading any single file in
-isolation: why there is a single data model instead of the usual DTO/domain/persistence split, how
-the gRPC transaction interceptor works and why it exists, and how a `Create` call turns into a
-Kubernetes custom resource on a workload cluster. Read this after [docs/API.md](API.md), which
+This document explains why the fulfillment service uses a single data model, how the gRPC
+transaction interceptor works, when request validation runs, how a `Create` call turns into a
+Kubernetes custom resource on a workload cluster, and how tenant and project deletion proceeds
+through child cleanup while finalizers are retained. Read this after [docs/API.md](API.md), which
 covers the public/private API split referenced throughout.
 
 File paths below link to `main`; if you're reading this from a different branch or commit, the
@@ -70,7 +70,7 @@ per resource purely through Go generics plus protobuf reflection over the resour
 
 `TxInterceptor.UnaryServer`
 ([`internal/database/database_tx_interceptor.go`](https://github.com/osac-project/osac/blob/main/fulfillment-service/internal/database/database_tx_interceptor.go))
-wraps every unary gRPC call: it begins a transaction before the handler runs, injects it into the
+normally wraps unary gRPC calls: it begins a transaction before the handler runs, injects it into the
 context (`TxIntoContext`), and commits or rolls back in a deferred block after the handler returns.
 Any code downstream retrieves the current transaction with
 `database.TxFromContext(ctx)` instead of receiving it as a parameter.
@@ -96,7 +96,55 @@ Known footgun: rollback is driven by `Tx.ReportError(&err)`
 ([`internal/database/database_tx.go`](https://github.com/osac-project/osac/blob/main/fulfillment-service/internal/database/database_tx.go)),
 which must be called (typically via `defer`) by any code path that can produce an error inside the
 transaction. If a handler forgets it, its error will not trigger a rollback — this is not enforced
-by the type system.
+by the type system. A handler that panics is rolled back before the panic propagates.
+
+Use `Tx.OnCommit` for work that must only happen once a change is stored, such as logging it. It
+never runs after a rollback or a failed commit.
+
+**Quota enforcement rides the same transaction.** When quota enforcement is enabled
+(`global.quota.enabled=true`), every create or update of a quota-annotated kind (except types) that
+a private server sends through the generic server passes one quota gate. When enforcement is
+disabled, the generic server still takes the tenant lock but runs no quota check. The quota APIs
+stay registered.
+Opening the gate locks the tenant's row in `tenants` (`FOR NO KEY UPDATE`, before any other row),
+and closing it runs the quota check after the fill-in: it prices the request from the annotations,
+counts the tenant's usage from the database, and refuses with `QUOTA_EXCEEDED` when a scope would
+go over a limit. Because the check and the write share the request's transaction, a refused
+request writes nothing, and the tenant lock serializes two concurrent requests in one tenant so
+they cannot both pass the check at READ COMMITTED. A request that crosses a warning threshold
+writes its warning to `quota_outbox` in the same transaction.
+
+The check runs before the write and adds the request's price to the tenant's usage. A resource the
+operator creates for an admitted parent adds nothing, because the check subtracts the room the
+parent's ask already reserved for it: the counter prices each parent row as its ask beyond what
+OSAC has already created for it, so a linked child converts reserved room into an existing row and
+moves no total. Only creates the system makes net this way, so a user cannot claim a parent and get
+room for free. A child beyond its parent's ask still adds its full price.
+
+**Provider-backed billing RPCs use that same ordinary transaction.** Account discovery
+(`BillingAccounts.List`) includes its full inventory, unseen sweep, requested page and private mapping
+before the outer commit. `Tx.OnCommit` opens freshness only after that commit; a page, mapping or
+commit failure leaves both rows and freshness unchanged. Local discovery admission is released when the
+handler returns, while the commit hook publishes freshness after the commit; a List in that short
+window may start a redundant walk, which the transaction-scoped advisory lock still serialises.
+Assignment Create, Update and private Signal
+read an unlocked snapshot, then gather bounded read-only provider evidence before any business locks.
+Finalization locks tenant → the complete original selected/previous account set in SQL id order →
+current interval, rereads material inputs and merges observations before token/interval writes. One
+database clock sample after I/O and locks, clamped to all history and the current tenant's
+`creation_timestamp`, closes and opens contiguous intervals.
+There are no billing nested transactions, durable operation leases or remote account writes. A bounded
+provider read may occupy a pooled connection; cancellation releases admission and the request transaction.
+All billing handlers report their final RPC error, including mapping failures.
+
+The billing tables use the same metadata columns and private protobuf JSON body as other objects.
+Their provider-observation columns are read-only projections for existing indexes, constraints and
+selectors, not a second writable model. Account Spec is empty and provider observations are nested in
+Status; assignments retain canonical typed tenant/account references and timestamped interval
+history. Billing deliberately has no generic change trigger or controller: discovery, assignment
+mutation and private Signal do not enqueue billing object events. Generic outbox behavior for other
+objects is unchanged. Billing also keeps no durable operation-lease table: no runtime consumer
+acquires, reserves or fences a billing operation, so there is nothing to expire or reap.
 
 ### Event delivery and reconciliation recovery
 
@@ -138,6 +186,17 @@ for latency, but every controller is written to tolerate a missed or replayed wa
 relist will eventually re-deliver the same state. Here it means the interesting failure mode isn't
 "lost update" (the periodic sync heals that) but "stale until the next sync", bounded by
 `syncInterval` when synchronization is enabled.
+
+## Request validation
+
+The gRPC [Protovalidate interceptor](https://github.com/osac-project/osac/blob/main/fulfillment-service/internal/validation/protovalidate_interceptor.go)
+checks `Create` requests against their protobuf constraints before invoking the handler.
+
+For `Update`, the interceptor leaves protobuf validation to the server. When a request includes
+`update_mask`, [`GenericServer`](https://github.com/osac-project/osac/blob/main/fulfillment-service/internal/servers/generic_server.go)
+copies the stored object, applies the selected fields, and validates the merged result before saving
+it. Required fields outside the mask keep their stored values and are validated with the updated
+fields.
 
 ## End-to-end flow: `Create` for a `BareMetalInstance`
 
@@ -288,3 +347,75 @@ This exact `selectHub` function is duplicated near-identically across roughly a 
 reconciler functions (`cluster`, `computeinstance`, `externalip`, `subnet`, `virtualnetwork`, ...) —
 worth knowing if you need to change placement logic, since today it means changing it in every
 copy.
+
+## End-to-end flow: cascading deletion of a Tenant and its Projects
+
+The private API's `Delete` method starts the lifecycle. When an object has finalizers, the request
+sets `metadata.deletion_timestamp`, but the object remains present until its controller finishes
+cleanup. The private API's finalizer update and version requirements are described in
+[API.md](API.md#update-when-supported); the distinction between a deletion request and the final
+deleted event is described in [API.md](API.md#events).
+
+The [tenant](../internal/controllers/tenant/tenant_reconciler_function.go) and
+[project](../internal/controllers/project/project_reconciler_function.go) controllers use the
+shared [`controllers.CascadeDeleteItems`](../internal/controllers/cascade_delete.go) helper to
+process children after the caller has listed them. The callers own filtering and pagination; the
+helper owns the common per-child Delete/Signal behavior:
+
+- An active child is sent a `Delete` request.
+- A child that already has `metadata.deletion_timestamp` is sent `Signal` when the caller provides
+  a signal function. Tenant deletion provides this for users and projects so their controllers get
+  another reconciliation prompt. Project memberships and secrets have no signal callback here, so
+  the parent waits for them to disappear.
+- `NotFound` from Delete or Signal means the child is already gone. Other errors are collected
+  while the helper continues processing sibling children; the caller then returns the error and
+  keeps its own finalizer.
+- `pending` is set when Delete or Signal succeeds, or returns an error other than `NotFound`, and
+  when the helper finds an already-deleting child with no signal callback. `NotFound` means the
+  child is already gone and does not set `pending`. Other errors are returned to the caller;
+  otherwise, `pending` tells it to stop parent cleanup for this pass. It does not guarantee that
+  the child is still pending after the request returns. The caller re-lists on a later
+  reconciliation before removing the parent finalizer.
+
+Tenant deletion is ordered to respect ownership and foreign-key dependencies:
+
+```text
+Tenant Delete requested
+  └─ keep TenantLifecycle finalizer
+      ├─ delete break-glass secret and clear its spec reference
+      ├─ delete tenant default networking
+      ├─ list and cascade-delete tenant users
+      │    └─ pending/error: stop and retry; do not delete projects yet
+      ├─ list and cascade-delete tenant projects
+      │    └─ pending/error: stop and retry
+      ├─ confirm that no projects remain
+      ├─ delete the tenant Vault namespace
+      ├─ delete the tenant's identity-provider organization
+      └─ remove TenantLifecycle finalizer
+```
+
+Users are removed before projects because they can reference the tenant's root project. Project
+controllers in turn wait for child projects, memberships, and project-scoped secrets before doing
+their own final cleanup. The tenant controller requeues after each pending user or project pass;
+it also checks the remaining project count before deleting the Vault namespace and identity-provider
+organization.
+
+Project deletion follows its own child-first sequence:
+
+1. If child projects remain, the project stays finalized. The controller reports `DELETING` when
+   all children are already deleting, or `DELETE_FAILED` when an active child must be deleted first.
+2. The controller requests deletion of project memberships. If any are still present, including
+   memberships already marked for deletion, it records `DELETING` and returns without removing the
+   project finalizer.
+3. The controller requests deletion of project-scoped secrets. If the cascade helper reports
+   `pending`, it requeues and retains the project finalizer.
+4. For a tenant's root project, the controller removes default networking. It then deletes the
+   project's identity-provider groups.
+5. Only after these steps succeed does the controller remove the project finalizer.
+
+The stop-and-relist rule is important even when a Delete request succeeds: some children archive
+synchronously, while others have their own finalizers and need more reconciliations. Keeping the
+parent finalizer makes the sequence safe in both cases. Watch events prompt normal reconciliation,
+and the periodic full sync described in [Event delivery and reconciliation
+recovery](#event-delivery-and-reconciliation-recovery) recovers progress if a notification is
+missed.

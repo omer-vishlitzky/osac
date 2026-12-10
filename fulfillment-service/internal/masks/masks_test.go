@@ -64,6 +64,69 @@ var _ = Describe("Calculator", func() {
 		})
 	})
 
+	Context("when metadata.version differs", func() {
+		It("should ignore a version change on its own", func() {
+			before := privatev1.Cluster_builder{
+				Metadata: privatev1.Metadata_builder{
+					Version:    1,
+					Finalizers: []string{"controller"},
+				}.Build(),
+			}.Build()
+
+			after := privatev1.Cluster_builder{
+				Metadata: privatev1.Metadata_builder{
+					Version:    2,
+					Finalizers: []string{"controller"},
+				}.Build(),
+			}.Build()
+
+			mask := calculator.Calculate(before, after)
+			Expect(mask.Paths).To(BeEmpty())
+		})
+
+		It("should report the other metadata changes without the version", func() {
+			before := privatev1.Cluster_builder{
+				Metadata: privatev1.Metadata_builder{
+					Version:    1,
+					Finalizers: []string{"controller"},
+				}.Build(),
+			}.Build()
+
+			after := privatev1.Cluster_builder{
+				Metadata: privatev1.Metadata_builder{
+					Version:    2,
+					Finalizers: []string{},
+				}.Build(),
+			}.Build()
+
+			mask := calculator.Calculate(before, after)
+			Expect(mask.Paths).To(ConsistOf("metadata.finalizers"))
+		})
+
+		It("should report a field named version outside metadata", func() {
+			before := privatev1.Cluster_builder{
+				Metadata: privatev1.Metadata_builder{
+					Version: 1,
+				}.Build(),
+				Spec: privatev1.ClusterSpec_builder{
+					Version: privatev1.ClusterVersionReference_builder{Name: "4.17"}.Build(),
+				}.Build(),
+			}.Build()
+
+			after := privatev1.Cluster_builder{
+				Metadata: privatev1.Metadata_builder{
+					Version: 2,
+				}.Build(),
+				Spec: privatev1.ClusterSpec_builder{
+					Version: privatev1.ClusterVersionReference_builder{Name: "4.18"}.Build(),
+				}.Build(),
+			}.Build()
+
+			mask := calculator.Calculate(before, after)
+			Expect(mask.Paths).To(ConsistOf("spec.version.name"))
+		})
+	})
+
 	Context("when scalar fields change", func() {
 		It("should detect state change", func() {
 			before := privatev1.Cluster_builder{
@@ -227,8 +290,8 @@ var _ = Describe("Calculator", func() {
 				Spec: privatev1.ClusterSpec_builder{
 					NodeSets: map[string]*privatev1.ClusterNodeSet{
 						"workers": privatev1.ClusterNodeSet_builder{
-							BaremetalInstanceType: privatev1.BareMetalInstanceTypeReference_builder{Id: "worker-type"}.Build(),
-							Size:                  proto.Int32(3),
+							BareMetal: privatev1.ClusterBareMetalWorkers_builder{InstanceType: privatev1.BareMetalInstanceTypeReference_builder{Id: "worker-type"}.Build()}.Build(),
+							Size:      proto.Int32(3),
 						}.Build(),
 					},
 				}.Build(),
@@ -238,8 +301,8 @@ var _ = Describe("Calculator", func() {
 				Spec: privatev1.ClusterSpec_builder{
 					NodeSets: map[string]*privatev1.ClusterNodeSet{
 						"workers": privatev1.ClusterNodeSet_builder{
-							BaremetalInstanceType: privatev1.BareMetalInstanceTypeReference_builder{Id: "worker-type"}.Build(),
-							Size:                  proto.Int32(5),
+							BareMetal: privatev1.ClusterBareMetalWorkers_builder{InstanceType: privatev1.BareMetalInstanceTypeReference_builder{Id: "worker-type"}.Build()}.Build(),
+							Size:      proto.Int32(5),
 						}.Build(),
 					},
 				}.Build(),
@@ -254,8 +317,8 @@ var _ = Describe("Calculator", func() {
 				Spec: privatev1.ClusterSpec_builder{
 					NodeSets: map[string]*privatev1.ClusterNodeSet{
 						"workers": privatev1.ClusterNodeSet_builder{
-							BaremetalInstanceType: privatev1.BareMetalInstanceTypeReference_builder{Id: "worker-type"}.Build(),
-							Size:                  proto.Int32(3),
+							BareMetal: privatev1.ClusterBareMetalWorkers_builder{InstanceType: privatev1.BareMetalInstanceTypeReference_builder{Id: "worker-type"}.Build()}.Build(),
+							Size:      proto.Int32(3),
 						}.Build(),
 					},
 				}.Build(),
@@ -265,12 +328,12 @@ var _ = Describe("Calculator", func() {
 				Spec: privatev1.ClusterSpec_builder{
 					NodeSets: map[string]*privatev1.ClusterNodeSet{
 						"workers": privatev1.ClusterNodeSet_builder{
-							BaremetalInstanceType: privatev1.BareMetalInstanceTypeReference_builder{Id: "worker-type"}.Build(),
-							Size:                  proto.Int32(3),
+							BareMetal: privatev1.ClusterBareMetalWorkers_builder{InstanceType: privatev1.BareMetalInstanceTypeReference_builder{Id: "worker-type"}.Build()}.Build(),
+							Size:      proto.Int32(3),
 						}.Build(),
 						"storage": privatev1.ClusterNodeSet_builder{
-							BaremetalInstanceType: privatev1.BareMetalInstanceTypeReference_builder{Id: "storage-type"}.Build(),
-							Size:                  proto.Int32(2),
+							BareMetal: privatev1.ClusterBareMetalWorkers_builder{InstanceType: privatev1.BareMetalInstanceTypeReference_builder{Id: "storage-type"}.Build()}.Build(),
+							Size:      proto.Int32(2),
 						}.Build(),
 					},
 				}.Build(),
@@ -285,12 +348,12 @@ var _ = Describe("Calculator", func() {
 				Spec: privatev1.ClusterSpec_builder{
 					NodeSets: map[string]*privatev1.ClusterNodeSet{
 						"workers": privatev1.ClusterNodeSet_builder{
-							BaremetalInstanceType: privatev1.BareMetalInstanceTypeReference_builder{Id: "worker-type"}.Build(),
-							Size:                  proto.Int32(3),
+							BareMetal: privatev1.ClusterBareMetalWorkers_builder{InstanceType: privatev1.BareMetalInstanceTypeReference_builder{Id: "worker-type"}.Build()}.Build(),
+							Size:      proto.Int32(3),
 						}.Build(),
 						"storage": privatev1.ClusterNodeSet_builder{
-							BaremetalInstanceType: privatev1.BareMetalInstanceTypeReference_builder{Id: "storage-type"}.Build(),
-							Size:                  proto.Int32(2),
+							BareMetal: privatev1.ClusterBareMetalWorkers_builder{InstanceType: privatev1.BareMetalInstanceTypeReference_builder{Id: "storage-type"}.Build()}.Build(),
+							Size:      proto.Int32(2),
 						}.Build(),
 					},
 				}.Build(),
@@ -300,8 +363,8 @@ var _ = Describe("Calculator", func() {
 				Spec: privatev1.ClusterSpec_builder{
 					NodeSets: map[string]*privatev1.ClusterNodeSet{
 						"workers": privatev1.ClusterNodeSet_builder{
-							BaremetalInstanceType: privatev1.BareMetalInstanceTypeReference_builder{Id: "worker-type"}.Build(),
-							Size:                  proto.Int32(3),
+							BareMetal: privatev1.ClusterBareMetalWorkers_builder{InstanceType: privatev1.BareMetalInstanceTypeReference_builder{Id: "worker-type"}.Build()}.Build(),
+							Size:      proto.Int32(3),
 						}.Build(),
 					},
 				}.Build(),
@@ -359,10 +422,6 @@ var _ = Describe("Calculator", func() {
 				Status: privatev1.TenantStatus_builder{
 					State:         privatev1.TenantState_TENANT_STATE_PENDING,
 					IdpTenantName: "my-tenant",
-					BreakGlassCredentials: privatev1.BreakGlassCredentials_builder{
-						Username: "my-tenant-osac-break-glass",
-						Password: "secret",
-					}.Build(),
 				}.Build(),
 			}.Build()
 
@@ -375,7 +434,6 @@ var _ = Describe("Calculator", func() {
 
 			mask := calculator.Calculate(before, after)
 			Expect(mask.Paths).To(ContainElement("status.state"))
-			Expect(mask.Paths).To(ContainElement("status.break_glass_credentials"))
 		})
 
 		It("should detect cleared top-level message field", func() {

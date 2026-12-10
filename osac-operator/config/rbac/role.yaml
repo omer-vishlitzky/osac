@@ -13,6 +13,7 @@ rules:
   resources:
   - configmaps
   - pods
+  - services
   verbs:
   - get
   - list
@@ -60,6 +61,14 @@ rules:
   - list
   - patch
   - update
+  - watch
+- apiGroups:
+  - agent-install.openshift.io
+  resources:
+  - nmstateconfigs
+  verbs:
+  - get
+  - list
   - watch
 - apiGroups:
   - cdi.kubevirt.io
@@ -201,6 +210,13 @@ rules:
   - patch
   - update
   - watch
+- apiGroups:
+  - route.openshift.io
+  resources:
+  - routes
+  verbs:
+  - get
+  - list
 - apiGroups:
   - storage.k8s.io
   resources:

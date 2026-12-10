@@ -23,9 +23,35 @@ import (
 	clnt "sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/osac-project/osac/fulfillment-service/internal/auth"
+	"github.com/osac-project/osac/fulfillment-service/internal/database"
 	"github.com/osac-project/osac/fulfillment-service/internal/database/dao"
 	privatev1 "github.com/osac-project/osac/proto/gen/osac/private/v1"
 )
+
+// commitSuiteTxFixtures commits the suite transaction — including the testTenant row it created — and
+// replaces ctx with a transaction-less context that still carries the transaction manager. The suite
+// installs a fresh database per spec, so committing cannot leak rows across specs. Catalog inventory
+// fills sweep in their own committed transaction, so fixture rows must be committed before a List
+// through the cache can see them.
+func commitSuiteTxFixtures() {
+	if suiteTx != nil {
+		ExpectWithOffset(1, suiteTx.End(ctx)).To(Succeed())
+		suiteTx = nil
+	}
+	ctx = database.TxManagerIntoContext(context.Background(), tm)
+}
+
+// seedCommittedCatalogFixtures commits the suite transaction and then seeds catalog rows inside an
+// independent committed transaction, so the inventory cache's sweep transaction — which never borrows
+// the suite transaction — can see them.
+func seedCommittedCatalogFixtures(seed func(context.Context)) {
+	commitSuiteTxFixtures()
+	_, err := database.WithNewTx(ctx, func(txCtx context.Context) (struct{}, error) {
+		seed(txCtx)
+		return struct{}{}, nil
+	})
+	ExpectWithOffset(1, err).ToNot(HaveOccurred())
+}
 
 // stubHubClientProvider is a test double for HubClientProvider that returns a fixed client.
 type stubHubClientProvider struct {
@@ -78,7 +104,9 @@ func createComputeInstanceInState(
 	}
 	status := privatev1.ComputeInstanceStatus_builder{State: state, Hub: hubID}
 	if state == privatev1.ComputeInstanceState_COMPUTE_INSTANCE_STATE_RUNNING {
-		status.InternalIpAddress = "10.0.0.10"
+		status.Interfaces = []*privatev1.ComputeInstanceInterfaceStatus{
+			privatev1.ComputeInstanceInterfaceStatus_builder{Name: "tenant", IpAddress: "10.0.0.10"}.Build(),
+		}
 		status.ComputeNetworkAttachmentStatuses = []*privatev1.ComputeNetworkAttachmentStatus{
 			privatev1.ComputeNetworkAttachmentStatus_builder{IpAddress: "10.0.0.10"}.Build(),
 		}
@@ -133,6 +161,87 @@ func createDiskImageWithLifecycle(
 			}.Build(),
 		}.Build(),
 	).Do(ctx)
+	ExpectWithOffset(1, err).ToNot(HaveOccurred())
+}
+
+// seedClusterTenantDefaultNetworking seeds a labeled default VirtualNetwork, Subnet (with IPv4 CIDR,
+// READY), and SecurityGroup (READY) for the given tenant/project so Cluster Create can complete
+// omitted/partial network_attachment from tenant defaults. Project may be empty.
+func seedClusterTenantDefaultNetworking(ctx context.Context, tenant, project string) {
+	suffix := tenant
+	if project != "" {
+		suffix = tenant + "-" + project
+	}
+	vnID := "tenant-default-vn-" + suffix
+	subnetID := "tenant-default-subnet-" + suffix
+	sgID := "tenant-default-sg-" + suffix
+
+	vnDao, err := dao.NewGenericDAO[*privatev1.VirtualNetwork]().
+		SetLogger(logger).
+		SetTenancyLogic(tenancy).
+		Build()
+	ExpectWithOffset(1, err).ToNot(HaveOccurred())
+	_, err = vnDao.Create().SetObject(privatev1.VirtualNetwork_builder{
+		Id: vnID,
+		Metadata: privatev1.Metadata_builder{
+			Name:    vnID,
+			Tenant:  tenant,
+			Project: project,
+			Labels:  map[string]string{defaultLabel: "true"},
+		}.Build(),
+		Spec: privatev1.VirtualNetworkSpec_builder{Ipv4Cidr: new("10.200.0.0/16")}.Build(),
+		Status: privatev1.VirtualNetworkStatus_builder{
+			State: privatev1.VirtualNetworkState_VIRTUAL_NETWORK_STATE_READY,
+			Hub:   "network-hub-a",
+		}.Build(),
+	}.Build()).Do(ctx)
+	ExpectWithOffset(1, err).ToNot(HaveOccurred())
+
+	subnetsDao, err := dao.NewGenericDAO[*privatev1.Subnet]().
+		SetLogger(logger).
+		SetTenancyLogic(tenancy).
+		Build()
+	ExpectWithOffset(1, err).ToNot(HaveOccurred())
+	_, err = subnetsDao.Create().SetObject(privatev1.Subnet_builder{
+		Id: subnetID,
+		Metadata: privatev1.Metadata_builder{
+			Name:    subnetID,
+			Tenant:  tenant,
+			Project: project,
+			Labels:  map[string]string{defaultLabel: "true"},
+		}.Build(),
+		Spec: privatev1.SubnetSpec_builder{
+			VirtualNetwork: privatev1.VirtualNetworkLocalReference_builder{Id: vnID}.Build(),
+			Ipv4Cidr:       new("10.200.0.0/24"),
+		}.Build(),
+		Status: privatev1.SubnetStatus_builder{
+			State: privatev1.SubnetState_SUBNET_STATE_READY,
+			Hub:   "network-hub-a",
+		}.Build(),
+	}.Build()).Do(ctx)
+	ExpectWithOffset(1, err).ToNot(HaveOccurred())
+
+	sgDao, err := dao.NewGenericDAO[*privatev1.SecurityGroup]().
+		SetLogger(logger).
+		SetTenancyLogic(tenancy).
+		Build()
+	ExpectWithOffset(1, err).ToNot(HaveOccurred())
+	_, err = sgDao.Create().SetObject(privatev1.SecurityGroup_builder{
+		Id: sgID,
+		Metadata: privatev1.Metadata_builder{
+			Name:    sgID,
+			Tenant:  tenant,
+			Project: project,
+			Labels:  map[string]string{defaultLabel: "true"},
+		}.Build(),
+		Spec: privatev1.SecurityGroupSpec_builder{
+			VirtualNetwork: privatev1.VirtualNetworkLocalReference_builder{Id: vnID}.Build(),
+		}.Build(),
+		Status: privatev1.SecurityGroupStatus_builder{
+			State: privatev1.SecurityGroupState_SECURITY_GROUP_STATE_READY,
+			Hub:   "network-hub-a",
+		}.Build(),
+	}.Build()).Do(ctx)
 	ExpectWithOffset(1, err).ToNot(HaveOccurred())
 }
 

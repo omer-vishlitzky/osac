@@ -29,8 +29,8 @@ import (
 
 	"github.com/osac-project/osac/bare-metal-fulfillment-operator/internal/baremetalhost"
 	"github.com/osac-project/osac/bare-metal-fulfillment-operator/internal/bmcdiscovery"
+	bmcCredentials "github.com/osac-project/osac/bare-metal-fulfillment-operator/internal/credentials"
 	"github.com/osac-project/osac/bare-metal-fulfillment-operator/internal/netboxclient"
-	"github.com/osac-project/osac/bare-metal-fulfillment-operator/internal/secretapi"
 	"github.com/osac-project/osac/bare-metal-fulfillment-operator/internal/shared"
 )
 
@@ -76,25 +76,24 @@ type NetBoxAPI interface {
 	PatchDevice(ctx context.Context, id string, patch netboxclient.DevicePatch, etag string) (netboxclient.DeviceSnapshot, error)
 }
 
-// SecretAPIClient defines the Secret API operations used by the NetBox inventory.
-type SecretAPIClient interface {
-	List(ctx context.Context, filter secretapi.Filter, limit int32) (secretapi.ListResult, error)
-	Get(ctx context.Context, id string) (secretapi.Secret, error)
-	Close() error
-}
-
-// CredentialsReaderRepository returns BMC credentials for a NetBox device.
-type CredentialsReaderRepository interface {
-	GetCredentials(ctx context.Context, hostID string) (*BMCCredentials, error)
-	Close() error
-}
-
 // NetBoxClientConfig contains the mounted-file and endpoint settings for NetBox.
 type NetBoxClientConfig struct {
-	URL               string `json:"url"`
-	TokenFile         string `json:"tokenFile"`
-	CAFile            string `json:"caFile"`
-	AllowInsecureHTTP bool   `json:"allowInsecureHTTP"`
+	URL       string `json:"url"`
+	TokenFile string `json:"tokenFile"`
+	CAFile    string `json:"caFile"`
+	// EnableBMCCertificateVerification defaults BMC certificate verification for
+	// created BareMetalHosts. A nil pointer resolves to enabled; the per-device
+	// osac_bmc_certificate_verification field overrides it.
+	EnableBMCCertificateVerification *bool `json:"enableBMCCertificateVerification"`
+}
+
+// BMCVerificationEnabled resolves the inventory-wide default; an absent setting
+// resolves to enabled.
+func (c *NetBoxClientConfig) BMCVerificationEnabled() bool {
+	if c == nil || c.EnableBMCCertificateVerification == nil {
+		return true
+	}
+	return *c.EnableBMCCertificateVerification
 }
 
 // ParseNetBoxOptions extracts the NetBox-specific settings from inventory
@@ -127,15 +126,21 @@ func ParseNetBoxOptions(options map[string]any) (*NetBoxClientConfig, error) {
 type NetBoxClient struct {
 	api               NetBoxAPI
 	bmhManager        baremetalhost.BMHLifecycleManager
+	credentialsWriter bmcCredentials.Writer
 	hostClass         string
-	credentialsReader CredentialsReaderRepository
+	credentialsReader bmcCredentials.Reader
+	// enableBMCCertificateVerification is the inventory-wide default for BMC
+	// certificate verification on created BareMetalHosts; per-device NetBox
+	// data wins.
+	enableBMCCertificateVerification bool
 }
 
 var (
 	_ Client = (*NetBoxClient)(nil)
 )
 
-// NewNetBoxAPI constructs the secure NetBox API dependency from mounted configuration.
+// NewNetBoxAPI constructs the secure NetBox API dependency from mounted
+// configuration.
 func NewNetBoxAPI(config *Config) (NetBoxAPI, error) {
 	if config == nil {
 		return nil, fmt.Errorf("netbox inventory config is required")
@@ -146,10 +151,9 @@ func NewNetBoxAPI(config *Config) (NetBoxAPI, error) {
 	}
 
 	api, err := netboxclient.New(netboxclient.Config{
-		Endpoint:          netBoxConfig.URL,
-		TokenFile:         netBoxConfig.TokenFile,
-		CAFile:            netBoxConfig.CAFile,
-		AllowInsecureHTTP: netBoxConfig.AllowInsecureHTTP,
+		Endpoint:  netBoxConfig.URL,
+		TokenFile: netBoxConfig.TokenFile,
+		CAFile:    netBoxConfig.CAFile,
 	})
 	if err != nil {
 		return nil, err
@@ -158,12 +162,21 @@ func NewNetBoxAPI(config *Config) (NetBoxAPI, error) {
 }
 
 // NewNetBoxClient creates a NetBox inventory client with injected dependencies.
-func NewNetBoxClient(api NetBoxAPI, bmhManager baremetalhost.BMHLifecycleManager, hostClass string, credentialsReader CredentialsReaderRepository) *NetBoxClient {
+func NewNetBoxClient(
+	api NetBoxAPI,
+	bmhManager baremetalhost.BMHLifecycleManager,
+	credentialsWriter bmcCredentials.Writer,
+	hostClass string,
+	credentialsReader bmcCredentials.Reader,
+	enableBMCCertificateVerification bool,
+) *NetBoxClient {
 	return &NetBoxClient{
-		api:               api,
-		bmhManager:        bmhManager,
-		hostClass:         hostClass,
-		credentialsReader: credentialsReader,
+		api:                              api,
+		bmhManager:                       bmhManager,
+		credentialsWriter:                credentialsWriter,
+		hostClass:                        hostClass,
+		credentialsReader:                credentialsReader,
+		enableBMCCertificateVerification: enableBMCCertificateVerification,
 	}
 }
 
@@ -289,7 +302,7 @@ func (c *NetBoxClient) assignNetBoxDevice(ctx context.Context, namespace, device
 	case netBoxAssignmentReadyToClaim:
 		connection, credentials, err := c.resolveNetBoxHostAccess(ctx, snapshot.Device)
 		if err != nil {
-			if errors.Is(err, ErrCredentialResolutionFailed) {
+			if errors.Is(err, bmcCredentials.ErrResolutionFailed) {
 				ctrllog.FromContext(ctx).Error(err, "NetBox device credentials are invalid; quarantining device", "deviceID", deviceID)
 				return c.markNetBoxDeviceFailed(ctx, deviceID, snapshot.ETag, credentialFailureMessage(err))
 			}
@@ -314,10 +327,10 @@ func (c *NetBoxClient) assignNetBoxDevice(ctx context.Context, namespace, device
 	}
 }
 
-func (c *NetBoxClient) resolveNetBoxHostAccess(ctx context.Context, device netboxclient.Device) (*netBoxConnectionData, *BMCCredentials, error) {
+func (c *NetBoxClient) resolveNetBoxHostAccess(ctx context.Context, device netboxclient.Device) (*netBoxConnectionData, *bmcCredentials.BMC, error) {
 	connection, err := netBoxConnection(device.CustomFields)
 	if err != nil {
-		return nil, nil, credentialResolutionFailure(err)
+		return nil, nil, fmt.Errorf("%w: %w", bmcCredentials.ErrResolutionFailed, err)
 	}
 	if c.credentialsReader == nil {
 		return nil, nil, errors.New("OSAC Secret API client is not configured")
@@ -329,13 +342,15 @@ func (c *NetBoxClient) resolveNetBoxHostAccess(ctx context.Context, device netbo
 	return connection, credentials, nil
 }
 
-func (c *NetBoxClient) prepareMetal3Host(ctx context.Context, host *Host, connection *netBoxConnectionData, credentials *BMCCredentials, bareMetalInstanceID string) (*Host, error) {
-	secretName := host.Name + bmcSecretSuffix
-	if err := c.bmhManager.EnsureBMCSecret(ctx, secretName, string(credentials.Username), string(credentials.Password), bareMetalInstanceID); err != nil {
+func (c *NetBoxClient) prepareMetal3Host(ctx context.Context, host *Host, connection *netBoxConnectionData, credentials *bmcCredentials.BMC, bareMetalInstanceID string) (*Host, error) {
+	if credentials == nil {
+		return nil, errors.New("BMC credentials are required")
+	}
+	if err := c.credentialsWriter.Create(ctx, bmcCredentials.Reference{HostID: host.Name, BMIID: bareMetalInstanceID}, *credentials); err != nil {
 		return nil, fmt.Errorf("failed to ensure BMC credentials Secret for NetBox host: %w", err)
 	}
 
-	params := bmhCreateParams(host.Name, connection.BMCAddress, secretName, connection.BootMACAddress, bareMetalInstanceID)
+	params := c.metal3HostCreateParams(ctx, host, connection, bareMetalInstanceID)
 	if err := c.bmhManager.CreateBMH(ctx, params); err != nil {
 		return nil, fmt.Errorf("failed to create BareMetalHost for NetBox host: %w", err)
 	}
@@ -348,11 +363,49 @@ func (c *NetBoxClient) prepareMetal3Host(ctx context.Context, host *Host, connec
 	return host, nil
 }
 
+// metal3HostCreateParams builds the creation parameters and logs every host
+// whose BMC certificate verification is disabled, naming the deciding layer.
+func (c *NetBoxClient) metal3HostCreateParams(
+	ctx context.Context,
+	host *Host,
+	connection *netBoxConnectionData,
+	bareMetalInstanceID string,
+) baremetalhost.CreateParams {
+	certVerificationEnabled, source := c.bmcCertificateVerification(connection)
+	if !certVerificationEnabled {
+		ctrllog.FromContext(ctx).Info(
+			"BMC certificate verification disabled for BareMetalHost",
+			"host", host.Name,
+			"source", source,
+		)
+	}
+	return baremetalhost.NewCreateParams(host.Name, connection.BMCAddress, connection.BootMACAddress,
+		bareMetalInstanceID, baremetalhost.CreateOptions{
+			DisableCertificateVerification: !certVerificationEnabled,
+		})
+}
+
+const (
+	// netBoxCertVerificationSource* label the layer that decided the BMC
+	// certificate-verification flag, for the claim log line.
+	netBoxCertVerificationSourceDevice  = "netbox-device"
+	netBoxCertVerificationSourceDefault = "inventory-default"
+)
+
+// bmcCertificateVerification resolves whether BMC certificate verification is
+// enabled: a per-device NetBox value wins, else the inventory default applies.
+func (c *NetBoxClient) bmcCertificateVerification(connection *netBoxConnectionData) (enabled bool, source string) {
+	if connection != nil && connection.EnableCertificateVerification != nil {
+		return *connection.EnableCertificateVerification, netBoxCertVerificationSourceDevice
+	}
+	return c.enableBMCCertificateVerification, netBoxCertVerificationSourceDefault
+}
+
 func credentialFailureMessage(err error) string {
 	switch {
-	case errors.Is(err, errMissingNetBoxSecret):
+	case errors.Is(err, bmcCredentials.ErrCredentialsNotFound):
 		return "OSAC: no BMC Secret matches this device. Add the system Secret label, then reset status to staged."
-	case errors.Is(err, errAmbiguousNetBoxSecret):
+	case errors.Is(err, bmcCredentials.ErrAmbiguousCredentials):
 		return "OSAC: multiple BMC Secrets match this device. Fix the labels, then reset status to staged."
 	default:
 		return "OSAC: BMC credentials are missing or invalid. Check the system Secret and device BMC settings; reset status to staged after repair."
@@ -554,7 +607,7 @@ func (c *NetBoxClient) deleteNetBoxResources(ctx context.Context, deviceID, bare
 	if err := c.deleteNetBoxBMH(ctx, name, bareMetalInstanceID); err != nil {
 		return err
 	}
-	return c.bmhManager.DeleteBMCSecret(ctx, name+bmcSecretSuffix, bareMetalInstanceID)
+	return c.credentialsWriter.Delete(ctx, bmcCredentials.Reference{HostID: name, BMIID: bareMetalInstanceID})
 }
 
 func (c *NetBoxClient) deleteNetBoxBMH(ctx context.Context, name, bareMetalInstanceID string) error {
@@ -688,152 +741,83 @@ func (c *NetBoxClient) customFieldLogicalPortMACs(ctx context.Context, deviceID 
 }
 
 const (
-	netBoxDeviceSecretLabelPrefix = "osac.openshift.io/netbox-device-"
-	netBoxBMCAddressField         = "osac_bmc_address"
-	netBoxBootMACField            = "osac_boot_mac"
-	secretListLimit               = 1
+	netBoxBMCAddressField = "osac_bmc_address"
+	netBoxBootMACField    = "osac_boot_mac"
+	// netBoxCertificateVerificationField is the optional per-device override of
+	// the BMH BMC certificate-verification setting.
+	netBoxCertificateVerificationField = "osac_bmc_certificate_verification"
 )
-
-// ErrCredentialResolutionFailed identifies invalid or missing device credentials.
-var ErrCredentialResolutionFailed = errors.New("NetBox BMC credential resolution failed")
 
 // netBoxConnectionData contains validated BMC connection data from one NetBox device.
 type netBoxConnectionData struct {
 	BMCAddress     string
 	BootMACAddress string
-}
-
-// BMCCredentials contains the credentials used to connect to a BMC.
-type BMCCredentials struct {
-	Username []byte
-	Password []byte
-}
-
-// NetBoxCredentialResolver finds the system Secret associated with a NetBox device.
-type NetBoxCredentialResolver struct {
-	secrets SecretAPIClient
-}
-
-var _ CredentialsReaderRepository = (*NetBoxCredentialResolver)(nil)
-
-// NewNetBoxCredentialResolver creates the NetBox-specific Secret resolver.
-func NewNetBoxCredentialResolver(secrets SecretAPIClient) *NetBoxCredentialResolver {
-	return &NetBoxCredentialResolver{secrets: secrets}
-}
-
-// GetCredentials resolves the unique system Secret associated with a NetBox host.
-func (r *NetBoxCredentialResolver) GetCredentials(ctx context.Context, hostID string) (*BMCCredentials, error) {
-	if r == nil || r.secrets == nil {
-		return nil, errors.New("OSAC Secret API client is not configured")
-	}
-	labelKey := netBoxDeviceSecretLabel(hostID)
-	secret, err := r.getDeviceSecret(ctx, labelKey)
-	if err != nil {
-		return nil, err
-	}
-	username, password, err := bmcCredentials(secret)
-	if err != nil {
-		return nil, credentialResolutionFailure(err)
-	}
-	return &BMCCredentials{Username: username, Password: password}, nil
-}
-
-// Close releases resources owned by the Secret API client.
-func (r *NetBoxCredentialResolver) Close() error {
-	if r == nil || r.secrets == nil {
-		return nil
-	}
-	return r.secrets.Close()
-}
-
-func netBoxDeviceSecretLabel(deviceID string) string {
-	return netBoxDeviceSecretLabelPrefix + deviceID
+	// EnableCertificateVerification is the per-device override of the BMC
+	// certificate-verification setting. Nil means the device does not set it and
+	// the inventory-wide default applies.
+	EnableCertificateVerification *bool
 }
 
 func netBoxConnection(customFields map[string]interface{}) (*netBoxConnectionData, error) {
+	address, err := netBoxBMCAddress(customFields)
+	if err != nil {
+		return nil, err
+	}
+	bootMAC, err := netBoxBootMAC(customFields)
+	if err != nil {
+		return nil, err
+	}
+	enableCertVerification, err := netBoxCertificateVerification(customFields)
+	if err != nil {
+		return nil, err
+	}
+	return &netBoxConnectionData{
+		BMCAddress:                    address,
+		BootMACAddress:                bootMAC,
+		EnableCertificateVerification: enableCertVerification,
+	}, nil
+}
+
+// netBoxBMCAddress validates the required BMC address custom field.
+func netBoxBMCAddress(customFields map[string]interface{}) (string, error) {
 	address, ok := netBoxStringField(customFields, netBoxBMCAddressField)
 	if !ok ||
 		strings.TrimSpace(address) != address ||
 		bmcdiscovery.ValidateBMCAddress(address) != nil {
-		return nil, errors.New("NetBox device has a missing or invalid BMC address")
+		return "", errors.New("NetBox device has a missing or invalid BMC address")
 	}
+	return address, nil
+}
+
+// netBoxBootMAC validates the required boot MAC custom field and returns it in
+// canonical lowercase form.
+func netBoxBootMAC(customFields map[string]interface{}) (string, error) {
 	bootMAC, ok := netBoxStringField(customFields, netBoxBootMACField)
 	if !ok {
-		return nil, errors.New("NetBox device has a missing or invalid boot MAC")
+		return "", errors.New("NetBox device has a missing or invalid boot MAC")
 	}
 	parsedMAC, err := net.ParseMAC(bootMAC)
 	if err != nil || len(parsedMAC) != 6 {
-		return nil, errors.New("NetBox device has a missing or invalid boot MAC")
+		return "", errors.New("NetBox device has a missing or invalid boot MAC")
 	}
-	return &netBoxConnectionData{
-		BMCAddress:     address,
-		BootMACAddress: strings.ToLower(parsedMAC.String()),
-	}, nil
+	return strings.ToLower(parsedMAC.String()), nil
+}
+
+// netBoxCertificateVerification reads the per-device BMC verification override.
+// A nil result means the field is unset and the inventory-wide default applies.
+func netBoxCertificateVerification(customFields map[string]interface{}) (*bool, error) {
+	raw, ok := customFields[netBoxCertificateVerificationField]
+	if !ok || raw == nil {
+		return nil, nil
+	}
+	value, ok := raw.(bool)
+	if !ok {
+		return nil, fmt.Errorf("NetBox device has an invalid %s value, expected a boolean", netBoxCertificateVerificationField)
+	}
+	return &value, nil
 }
 
 func netBoxStringField(fields map[string]interface{}, key string) (string, bool) {
 	value, ok := fields[key].(string)
 	return value, ok
-}
-
-func (r *NetBoxCredentialResolver) getDeviceSecret(ctx context.Context, labelKey string) (secretapi.Secret, error) {
-	filter := secretapi.FilterByTenantAndLabel("system", labelKey)
-	result, err := r.secrets.List(ctx, filter, secretListLimit)
-	if err != nil {
-		return secretapi.Secret{}, fmt.Errorf("failed to list OSAC Secrets for NetBox device: %w", err)
-	}
-	secretID, err := uniqueDeviceSecretID(result)
-	if err != nil {
-		if errors.Is(err, errMissingNetBoxSecret) || errors.Is(err, errAmbiguousNetBoxSecret) {
-			return secretapi.Secret{}, credentialResolutionFailure(err)
-		}
-		return secretapi.Secret{}, err
-	}
-	secret, err := r.secrets.Get(ctx, secretID)
-	if err != nil {
-		return secretapi.Secret{}, fmt.Errorf("failed to get OSAC Secret for NetBox device: %w", err)
-	}
-	if !isDeviceSecret(secret, labelKey) {
-		return secretapi.Secret{}, errors.New("OSAC Secret is not a system-scoped Secret associated with the NetBox device")
-	}
-	return secret, nil
-}
-
-func credentialResolutionFailure(err error) error {
-	return fmt.Errorf("%w: %w", ErrCredentialResolutionFailed, err)
-}
-
-var (
-	errMissingNetBoxSecret   = errors.New("no system-scoped OSAC Secret is associated with the NetBox device")
-	errAmbiguousNetBoxSecret = errors.New("multiple system-scoped OSAC Secrets are associated with the NetBox device")
-)
-
-func uniqueDeviceSecretID(result secretapi.ListResult) (string, error) {
-	if result.Total == 0 {
-		return "", errMissingNetBoxSecret
-	}
-	if result.Total > 1 {
-		return "", errAmbiguousNetBoxSecret
-	}
-	if result.Total != 1 || len(result.Items) != 1 {
-		return "", errors.New("inconsistent OSAC Secret list response for NetBox device")
-	}
-	return result.Items[0].ID, nil
-}
-
-func isDeviceSecret(secret secretapi.Secret, labelKey string) bool {
-	if secret.Tenant != "system" {
-		return false
-	}
-	_, found := secret.Labels[labelKey]
-	return found
-}
-
-func bmcCredentials(secret secretapi.Secret) ([]byte, []byte, error) {
-	username := secret.Data["username"]
-	password := secret.Data["password"]
-	if len(username) == 0 || len(password) == 0 {
-		return nil, nil, errors.New("OSAC Secret must contain non-empty username and password values")
-	}
-	return append([]byte(nil), username...), append([]byte(nil), password...), nil
 }

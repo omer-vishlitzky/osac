@@ -60,9 +60,12 @@ created by this phase.
 #### `ocp_small`
 Minimal OpenShift cluster configuration.
 
-Node counts and hardware types come from the Cluster request or a Cluster
-Catalog Item NodeSet policy. Every node set selects a BareMetalInstanceType;
-this template does not provide hardware defaults.
+Worker configuration comes from the Cluster request or its catalog item:
+
+- Node count for each node set
+- BareMetalInstanceType for each node set
+
+The template does not provide worker defaults.
 
 **Cluster credentials:**
 - `spec_defaults.pull_secret_secret`: Reference to a platform-managed pull Secret
@@ -90,8 +93,21 @@ The following are read from the `ComputeInstance` spec:
 | `spec.diskImage` | DiskImage reference (name or id) |
 | `spec.runStrategy` | VM run strategy (Always, Halted, etc.) |
 | `spec.sshKey` | SSH public key for VM access |
-| `spec.userDataSecretRef.name` | Secret containing cloud-init user data |
+| `spec.userDataSecretRef.name` | Management-cluster staging Secret for inline user data |
+| `spec.userDataFulfillmentSecretRef.id` | Canonical OSAC Secret ID for a direct Fulfillment read |
 | `spec.additionalDisks` | Additional data disks |
+
+The ComputeInstance create job reuses the Secret in the VM namespace when it
+matches the ComputeInstance and its `spec.userDataFulfillmentSecretRef.id`.
+When the job needs to create that copy, it uses the protected Fulfillment
+Secret reader credential and checks that the source belongs to the
+ComputeInstance tenant. Deleting the Fulfillment Secret leaves the local copy
+available. If the job needs a fresh copy after deletion, provisioning fails.
+Inline user data uses the staging Secret named in `spec.userDataSecretRef.name`.
+Submit ComputeInstances through Fulfillment so it validates tenant access and
+canonicalizes the reference before projection to Kubernetes. After rotating the
+reader credential, verify a fresh operator-driven ComputeInstance create with
+Secret-backed user data.
 
 **Windows-specific behavior** (when guest OS resolves to `windows`): hostname via sysprep unattend.xml (15-character NetBIOS limit), enhanced Hyper-V enlightenments and clock policy, SATA sysprep CD-ROM, optional CloudBase-Init user-data secret, 900s ready wait.
 
@@ -130,12 +146,14 @@ validation, and lifecycle management.
        required: true
    ```
 
-Cluster requests must include `spec.node_sets` with a positive size and a
-`baremetal_instance_type` reference, unless a Cluster Catalog Item supplies
-a locked or default NodeSet map. The resulting ClusterOrder passes each
-selected hardware type as `nodeRequests[].bareMetal.instanceType`.
+3. Implement provisioning tasks in `roles/my_cluster_template/tasks/install.yaml`.
 
-3. Implement provisioning tasks in `roles/my_cluster_template/tasks/install.yaml`
+   Cluster templates receive worker configuration through `ClusterOrder.spec.nodeRequests`.
+   Each entry contains:
+
+   - `numberOfNodes`: Requested worker count
+   - `bareMetal.instanceType`: Selected BareMetalInstanceType name
+
 4. Implement cleanup tasks in `roles/my_cluster_template/tasks/delete.yaml`
 
 The referenced Secret must be created by a platform administrator in the `shared` tenant before
@@ -204,38 +222,44 @@ template role with the filtered tier subset.
 
 2. Define storage provider metadata in `roles/my_provider_storage/meta/osac.yaml`:
    ```yaml
+   name: my-provider-storage
    title: My Storage Provider
+   description: >
+     Provisions storage resources for OSAC tenants. Describe what the role
+     creates and the credentials it manages.
    template_type: storage_provider
    implementation_strategy: my_provider
    capabilities:
-     supports_nfs: true
+     supported_protocols:
+       - nfs
+       - block
      provisioning_targets:
        - vmaas
        # Add caas only when this provider implements guest-cluster provisioning.
    ```
 
-3. Implement the three required action task files. Each receives `_provider_tiers`
-   (filtered tier subset for this provider) and `_provisioning_target` via `vars:`
-   from the dispatcher:
-   - `tasks/setup.yaml` — provision storage backend resources per tier.
+3. Implement the four required action task files. Each receives `_provider_tiers`
+   (filtered tier subset for this provider) and `_provider_backend_connections`
+   via `vars:` from the dispatcher:
+   - `tasks/setup.yaml` — provision or claim storage backend resources per tier.
      Must set `storage_provider_tenant_config` output fact (dict).
-   - `tasks/ensure_storage_class.yaml` — JIT K8s StorageClass provisioning per tier.
-     Must set `storage_provider_storage_class_names` (list of SC names, one per tier).
-     Must apply EP #26 labels (`osac.openshift.io/tenant`, `osac.openshift.io/storage-tier`).
-   - `tasks/teardown.yaml` — cleanup in reverse dependency order.
+   - `tasks/ensure_storage_class.yaml` — K8s StorageClass provisioning per tier.
+     Must set `storage_provider_storage_class_names` (list of SC entries, one per tier).
+     Must apply `osac.openshift.io/tenant`, `osac.openshift.io/storage-tier`, and
+     `osac.openshift.io/storage-provider` labels.
+   - `tasks/teardown_cluster_storage.yaml` — remove cluster-side K8s resources
+     (StorageClasses, VolumeSnapshotClasses, CSI Secrets/configs).
+   - `tasks/teardown_backend.yaml` — remove or release backend resources and hub
+     lifecycle Secrets.
 
-4. Add the provider name to the hardcoded allowlist in
-   `osac.service.storage_provider/tasks/main.yaml`. The allowlist is hardcoded
-   (not a variable) to prevent override via extra_vars.
-
-5. **Credential isolation:** Admin credentials (e.g., VAST VMS admin) must NEVER
+4. **Credential isolation:** Admin credentials (e.g., VAST VMS admin) must NEVER
    appear in tenant-namespace K8s Secrets. Provider roles must create per-tenant
    data-plane credentials and use only those in CSI Secrets. Admin credentials
    arrive via the `storage_provider_backend_connections` extra_var (resolved by
    osac-operator from the Tier API and keyed by `backend_id`) — there is no
    env-var or K8s Secret fallback for admin credentials.
 
-6. **Provisioning targets:** Each provider declares only the targets it implements
+5. **Provisioning targets:** Each provider declares only the targets it implements
    via `meta/osac.yaml`. `caas` is currently supported by the `lvms_storage`
    provider (installs LVMS on the guest cluster, creates per-tenant StorageClasses).
    HCP-level targets (`hcp_control_plane`, `hcp_worker_root`, `hcp_data_plane`)
@@ -289,6 +313,142 @@ The vendored `vastdata.vms` collection has no module for managers, roles, QoS po
 or API tokens — these 4 resources use `ansible.builtin.uri` directly. Per-tenant
 credentials are stored in a hub-cluster Secret and used in CSI Secrets. Password
 rotation requires teardown + re-provisioning.
+
+**VAST without admin credentials (tenant-credentials-only mode):** A backend runs in
+this mode only when its entry in `storage_backend_connections` is a mapping with a
+non-blank `endpoint` and a blank `username` and a blank `password`. Blank means missing,
+null or an empty string; there is no trimming, so whitespace counts as present. Any other
+incomplete shape, such as only one of the two credentials, a null or string entry, `{}` or a blank
+endpoint, is not this mode and fails the "missing one or more of endpoint,
+username, password" validation. In this mode `setup` and `teardown_backend` make no VAST
+calls, do not run the OLM-based vendor CSI operator install (`ensure_csi_operator.yaml`)
+and write no hub Secret. `setup` reports `tenant_credentials_only: true` in its tenant
+config. `ensure_storage_class` is not supported in this mode: it creates VMS views,
+policies and QoS with admin credentials. It fails with "VAST backend '<id>' has no admin
+credentials (tenant-credentials-only mode); StorageClass provisioning is not supported
+without admin credentials." before any hub Secret read or VAST call, and records reason
+`storage_class_unsupported_without_admin_credentials` in `osac_storage_provider_failures`.
+The dispatcher's hub vendor CSI controller step (`ensure_csi_backends.yaml`, off by
+default) is not affected by this mode: the hub VAST CSI controller is what the OSAC CSI
+volume path uses.
+
+- The mode is selected by missing credentials, so credentials that resolve empty (or
+  renamed keys) imitate it. Check what the operator passes if a backend unexpectedly
+  skips VAST work.
+- Limitation: this mode is not reachable through the API today: fulfillment-service
+  refuses a non-CSP storage backend without admin credentials ("credentials are required
+  for OSAC-managed storage backends"). It stays dormant until the API accepts a non-CSP
+  backend without admin credentials, which is expected under OSAC-7839. When it becomes
+  reachable, readiness for these backends has to come from the per-tenant record, because
+  a backend in this mode writes no hub Secret.
+- `setup` and `teardown_backend` first read the hub Secret
+  (`<prefix><tenant>-<backend_id>`) through the Kubernetes API, so the role needs hub
+  access even without admin credentials. They refuse, and fail the job, when an
+  admin-flow hub Secret exists (the VAST objects it records need admin credentials) or
+  when it cannot be read. Both record a failure in `osac_storage_provider_failures`
+  (reasons `admin_flow_leftovers_without_credentials` and `hub_secret_unreadable`).
+  The dispatcher's `ignore_errors` does not catch failures raised inside the included
+  role files, so a refusal in `teardown_backend` fails the teardown job and stops that
+  tenant's remaining backends. A refusal in `setup` also stops the tenant's remaining
+  backends, because the dispatcher's setup loop has no rescue.
+- The leftovers check relies on the hub Secret. VAST objects left without a Secret are
+  not detected: a failed admin-flow rollback (which deletes the Secret before the VAST
+  cleanup) or a job killed before the Secret write.
+- `teardown_backend` must not be dispatched with a guest kubeconfig: the hub Secret
+  lookup would miss and the teardown would report nothing to remove.
+
+**NetApp provider specifics (`netapp_storage`):** The `netapp_storage` role serves
+OSAC-managed NetApp ONTAP block tiers on VMaaS through NetApp Trident (`ontap-san`
+driver). It never calls the ONTAP API itself: Trident on the target cluster does,
+and Trident must already be installed there. The role writes no hub Secret.
+
+The role does not prepare worker nodes. Before any workload attaches a volume, the
+target cluster's workers must be prepared for the SAN transport in
+`netapp_storage_san_type`. For `fcp` and `iscsi`, Trident fails the attach when
+`multipathd` is not running or `find_multipaths` is `yes` or `smart` (NetApp's
+worker node preparation sets `find_multipaths no` in `/etc/multipath.conf`); `fcp`
+also needs FC switch zoning between the worker and SVM WWPNs. The role's own steps
+(`TridentBackendConfig` binding, `StorageClass` creation) and volume provisioning
+succeed without this, so missing node preparation first shows up when a VM or pod
+attaches a disk. The
+[NetApp provider page](../../../../../docs/storage/providers/netapp.md#worker-node-preparation)
+has the failure messages, an example MachineConfig for the multipath
+configuration, and the per-node check.
+
+No OSAC workflow calls this role yet. Three separate changes gate it: the service
+dispatcher routes the `netapp` product key to `osac_csi_storage`, osac-operator does
+not send `tenant_preparation` or `provider_config`, and the API accepts a `netapp`
+StorageBackend only with `cspManaged: true` (`netapp_requires_csp_managed`).
+
+Each dispatched `backend_id` uses exactly one of two modes, selected by its
+`storage_provider_backend_connections` entry:
+
+- **Dedicated-SVM mode (`tenant_preparation`):** the tenant is assigned a
+  storage-administrator-prepared SVM. `ensure_storage_class` creates, on the target
+  cluster, a per-tenant CSI `Secret` and `TridentBackendConfig` (one labeled virtual
+  pool per tier, `useREST: true`) in the Trident namespace and one `StorageClass` per
+  tier. A call may name only some of the tenant's tiers (VM creation dispatches just
+  the tiers that have no `StorageClass` yet): it adds or updates the virtual pools of
+  the tiers it names and keeps every other pool on the `TridentBackendConfig`, in the
+  same position. Pools are removed only when `teardown_cluster_storage` deletes the
+  `TridentBackendConfig`. The API server rejects the write (HTTP 409) when another
+  run for the same tenant and backend changed the object after this call read it;
+  the call then reads it again and retries, and fails after five rejected writes.
+  Expected input:
+  ```yaml
+  storage_provider_backend_connections:
+    <backend_id>:
+      endpoint: https://<cluster-mgmt-lif>     # fallback management endpoint
+      tenant_preparation:
+        provider_config:
+          svm: <prepared SVM name>              # required
+          username: <SVM runtime account>       # required, used by Trident
+          password: <SVM runtime password>      # required, used by Trident
+          management_lif: <svm-mgmt-lif>        # SVM's own management LIF
+          qos_policies:                         # tier name -> policy group
+            <tier name>: <existing QoS policy group on the SVM>
+  ```
+  `managementLIF` must match the credential scope: an SVM-scoped account (for
+  example `vsadmin`) authenticates only through that SVM's management LIF, so supply
+  `management_lif`; the backend `endpoint` (cluster management LIF) is used only when
+  `management_lif` is absent, which suits cluster-scoped accounts.
+  Trident verifies the management LIF's TLS certificate against
+  `TridentBackendConfig.trustedCACertificate`, which the role fills from the
+  cluster trust bundle (`/etc/ca-bundle/bundle.pem`, the trust-manager `ca-bundle`
+  ConfigMap mounted in the storage-operations and compute-instance-operations
+  instance groups, where `ensure_storage_class` runs). To trust an ONTAP
+  CA, add it as a Secret (key `ca.crt`) labeled `osac.openshift.io/ca-bundle:
+  additional` in the cert-manager namespace. Verification is standard TLS, so the
+  certificate must carry a SAN matching `management_lif` (an IP SAN when the LIF is
+  an address); a Common-Name-only certificate is rejected even when trusted.
+  `NETAPP_VALIDATE_CERTS=false` omits `trustedCACertificate`, and Trident then skips
+  certificate verification; it is an explicit opt-out for lab endpoints only.
+  ONTAP QoS policy groups are created by a cluster administrator, belong to one SVM,
+  and are only referenced by name from Trident virtual pools; Trident does not check
+  they exist until it provisions a volume. A tier that requests bandwidth QoS
+  (non-zero `qos_limits.static_limits`) must therefore have a `qos_policies` entry,
+  or `setup`/`ensure_storage_class` fail. Create those policy groups non-shared
+  (`-is-shared false`); ONTAP enforces a single combined MB/s ceiling, not separate
+  read and write limits.
+- **Shared-TBC mode (`provider_config.profiles`):** the tenant consumes virtual pools
+  of a customer-managed `TridentBackendConfig` shared by several tenants. Expected
+  input: `storage_provider_backend_connections[backend_id].provider_config.profiles`
+  (`[{name, shared: {tbc_namespace, tbc_name}}]`) and, per tier,
+  `provider_config.{profile, pool_selector}`. `ensure_storage_class` reads the
+  referenced `TridentBackendConfig` and fails unless it can be read, is `Bound`, and
+  uses `ontap-san` with a supported `sanType`, so the credentials the job uses on the
+  target cluster need `get` on `tridentbackendconfigs` in `tbc_namespace`. It then
+  creates per-tenant per-tier `StorageClass`es with `parameters.selector` and
+  `parameters.storagePools: "<backendName>:.*"`; the pin keeps a class from matching
+  equally labeled pools on another Trident backend. It never creates or deletes
+  customer TBCs or Secrets. Bandwidth QoS belongs to the customer's virtual pools, so
+  tiers with non-zero `qos_limits.static_limits` are rejected.
+
+`teardown_cluster_storage` removes only OSAC-managed resources
+(`app.kubernetes.io/managed-by=osac-aap`) and refuses to remove anything while a
+PersistentVolume or PersistentVolumeClaim still uses one of the tenant's
+StorageClasses. `teardown_backend` leaves the prepared SVM, accounts, and QoS policy
+groups untouched.
 
 **Block encryption:** When `spec.blockEncryptionPassphrase` is provided in the Tenant CR
 event payload, the passphrase is persisted to the hub Secret during `setup` and used by

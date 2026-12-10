@@ -20,9 +20,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -44,7 +47,46 @@ func (f TokenExchangerFunc) Exchange(ctx context.Context, subjectToken string, s
 	return f(ctx, subjectToken, subject)
 }
 
-var errOAuthTokenExchangeUnavailable = errors.New("OAuth token exchange is unavailable")
+var (
+	errOAuthTokenExchangeUnavailable              = errors.New("OAuth token exchange is unavailable")
+	errOAuthTokenExchangeCallerIdentityChanged    = errors.New("OAuth token exchange changed the caller identity")
+	errOAuthTokenExchangeCallerPermissionsChanged = errors.New("OAuth token exchange changed the caller permissions")
+)
+
+type loggingTokenExchanger struct {
+	delegate TokenExchanger
+	logger   *slog.Logger
+}
+
+func withTokenExchangeLogging(delegate TokenExchanger, logger *slog.Logger) TokenExchanger {
+	return &loggingTokenExchanger{delegate: delegate, logger: logger}
+}
+
+func (e *loggingTokenExchanger) Exchange(
+	ctx context.Context, subjectToken string, subject *jwt.Token,
+) (string, error) {
+	token, err := e.delegate.Exchange(ctx, subjectToken, subject)
+	if err != nil && ctx.Err() == nil && e.logger != nil {
+		e.logger.WarnContext(ctx, "MCP token exchange failed",
+			slog.String("request_id", toolRequestIDFromContext(ctx)),
+			slog.String("reason_category", tokenExchangeFailureCategory(err)),
+		)
+	}
+	return token, err
+}
+
+func tokenExchangeFailureCategory(err error) string {
+	switch {
+	case errors.Is(err, errOAuthTokenExchangeUnavailable):
+		return "exchange_unavailable"
+	case errors.Is(err, errOAuthTokenExchangeCallerIdentityChanged):
+		return "caller_identity_mismatch"
+	case errors.Is(err, errOAuthTokenExchangeCallerPermissionsChanged):
+		return "caller_permissions_mismatch"
+	default:
+		return "exchange_rejected"
+	}
+}
 
 type oauthTokenExchanger struct {
 	endpoint     string
@@ -70,9 +112,18 @@ func newOAuthTokenExchanger(endpoint, clientID, clientSecret string, client *htt
 	return &oauthTokenExchanger{endpoint: endpoint, clientID: clientID, clientSecret: clientSecret, client: &safeClient, validator: validator}, nil
 }
 
-func (e *oauthTokenExchanger) Exchange(ctx context.Context, subjectToken string, subject *jwt.Token) (string, error) {
+func (e *oauthTokenExchanger) Exchange(
+	ctx context.Context, subjectToken string, subject *jwt.Token,
+) (string, error) {
+	token, _, err := e.ExchangeWithExpiration(ctx, subjectToken, subject)
+	return token, err
+}
+
+func (e *oauthTokenExchanger) ExchangeWithExpiration(
+	ctx context.Context, subjectToken string, subject *jwt.Token,
+) (string, time.Time, error) {
 	if subjectToken == "" || subject == nil {
-		return "", errors.New("MCP caller token is missing")
+		return "", time.Time{}, errors.New("MCP caller token is missing")
 	}
 	form := url.Values{
 		"grant_type":           {"urn:ietf:params:oauth:grant-type:token-exchange"},
@@ -82,7 +133,7 @@ func (e *oauthTokenExchanger) Exchange(ctx context.Context, subjectToken string,
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, e.endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
-		return "", errors.New("cannot prepare OAuth token exchange")
+		return "", time.Time{}, errors.New("cannot prepare OAuth token exchange")
 	}
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	request.Header.Set("Accept", "application/json")
@@ -92,15 +143,15 @@ func (e *oauthTokenExchanger) Exchange(ctx context.Context, subjectToken string,
 	request.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(credentials)))
 	response, err := e.client.Do(request)
 	if err != nil {
-		return "", errOAuthTokenExchangeUnavailable
+		return "", time.Time{}, errOAuthTokenExchangeUnavailable
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		// Authorization server error bodies may contain tokens and identity data.
 		if response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= http.StatusInternalServerError {
-			return "", fmt.Errorf("%w: authorization server returned HTTP %d", errOAuthTokenExchangeUnavailable, response.StatusCode)
+			return "", time.Time{}, errOAuthTokenExchangeUnavailable
 		}
-		return "", fmt.Errorf("OAuth token exchange failed with HTTP %d", response.StatusCode)
+		// Authorization server error bodies may contain tokens and identity data.
+		return "", time.Time{}, fmt.Errorf("OAuth token exchange failed with HTTP %d", response.StatusCode)
 	}
 	var result struct {
 		AccessToken     string `json:"access_token"`
@@ -111,16 +162,20 @@ func (e *oauthTokenExchanger) Exchange(ctx context.Context, subjectToken string,
 	if err != nil || len(body) > 64<<10 || json.Unmarshal(body, &result) != nil || result.AccessToken == "" ||
 		result.AccessToken == subjectToken ||
 		result.IssuedTokenType != "urn:ietf:params:oauth:token-type:access_token" || !strings.EqualFold(result.TokenType, "Bearer") {
-		return "", errors.New("OAuth token exchange returned an invalid access token response")
+		return "", time.Time{}, errors.New("OAuth token exchange returned an invalid access token response")
 	}
 	apiToken, err := e.validator.Validate(ctx, result.AccessToken)
 	if err != nil {
-		return "", errors.New("OAuth token exchange returned an invalid API token")
+		return "", time.Time{}, errors.New("OAuth token exchange returned an invalid API token")
 	}
 	if err := sameCaller(subject, apiToken); err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
-	return result.AccessToken, nil
+	expiration, err := apiToken.Claims.GetExpirationTime()
+	if err != nil || expiration == nil {
+		return "", time.Time{}, errors.New("OAuth token exchange returned an API token without expiration")
+	}
+	return result.AccessToken, expiration.Time, nil
 }
 
 func sameCaller(source, target *jwt.Token) error {
@@ -130,16 +185,47 @@ func sameCaller(source, target *jwt.Token) error {
 	targetIssuer, targetIssuerErr := target.Claims.GetIssuer()
 	if sourceErr != nil || targetErr != nil || sourceSubject == "" || sourceSubject != targetSubject ||
 		sourceIssuerErr != nil || targetIssuerErr != nil || sourceIssuer == "" || sourceIssuer != targetIssuer {
-		return errors.New("OAuth token exchange changed the caller identity")
+		return errOAuthTokenExchangeCallerIdentityChanged
 	}
 	sourceContext, sourceErr := auth.ExtractAuthContext(source)
 	targetContext, targetErr := auth.ExtractAuthContext(target)
-	if sourceErr != nil || targetErr != nil || !reflect.DeepEqual(sourceContext, targetContext) {
-		return errors.New("OAuth token exchange changed the caller permissions")
+	if sourceErr != nil || targetErr != nil {
+		return errOAuthTokenExchangeCallerPermissionsChanged
+	}
+	// Each token's audience is validated separately. The exchange can change the
+	// OAuth client and audience while preserving the caller's permissions.
+	sourceContext.AuthorizedParty, targetContext.AuthorizedParty = "", ""
+	sourceContext.ClientID, targetContext.ClientID = "", ""
+	sourceContext.Audiences, targetContext.Audiences = nil, nil
+	sourceContext.RealmAccess = normalizeRealmRoleOrder(sourceContext.RealmAccess)
+	targetContext.RealmAccess = normalizeRealmRoleOrder(targetContext.RealmAccess)
+	if !reflect.DeepEqual(sourceContext, targetContext) {
+		return errOAuthTokenExchangeCallerPermissionsChanged
 	}
 	targetExpiry, err := target.Claims.GetExpirationTime()
 	if err != nil || targetExpiry == nil || !targetExpiry.After(time.Now()) {
 		return errors.New("OAuth token exchange returned an expired API token")
 	}
 	return nil
+}
+
+// Realm role order does not affect authorization. Sort copies so the original
+// token claims and all other authorization fields remain unchanged.
+func normalizeRealmRoleOrder(realmAccess map[string]any) map[string]any {
+	roles, ok := realmAccess["roles"].([]any)
+	if !ok || len(roles) < 2 {
+		return realmAccess
+	}
+	for _, role := range roles {
+		if _, ok := role.(string); !ok {
+			return realmAccess
+		}
+	}
+	sorted := slices.Clone(roles)
+	slices.SortFunc(sorted, func(a, b any) int {
+		return strings.Compare(a.(string), b.(string))
+	})
+	result := maps.Clone(realmAccess)
+	result["roles"] = sorted
+	return result
 }

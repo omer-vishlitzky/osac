@@ -1,12 +1,11 @@
 import { type MessageInitShape } from '@bufbuild/protobuf';
 
-import { ClusterSchema } from '@osac/types';
+import { ClusterNodeSetSchema, ClusterSchema } from '@osac/types';
 
 import type { ClusterWizardValues } from './fields';
 
 export const buildClusterCreatePayload = (
   values: ClusterWizardValues,
-  _catalogItem?: unknown,
 ): MessageInitShape<typeof ClusterSchema> => {
   const spec: MessageInitShape<typeof ClusterSchema>['spec'] = {
     catalogItem: {
@@ -20,32 +19,28 @@ export const buildClusterCreatePayload = (
     };
   }
 
-  const sshPublicKey = values.spec.sshPublicKey.value.trim();
-  if (!values.spec.sshPublicKey.locked && sshPublicKey) {
-    spec.sshPublicKey = sshPublicKey;
+  const sshKey = values.spec.sshKey.value.trim();
+  if (!values.spec.sshKey.locked && sshKey) {
+    spec.sshKey = { name: sshKey };
   }
 
   if (!values.spec.versionName.locked && values.spec.versionName.value) {
     spec.version = { name: values.spec.versionName.value };
   }
 
-  if (!values.spec.nodeSetRows.locked) {
-    const nodeSets = Object.create(null) as Record<
-      string,
-      { baremetalInstanceType: { id: string }; size: number }
-    >;
+  if (!values.spec.nodeSetRows.locked && !!values.spec.nodeSetRows.value.length) {
+    const nodeSets: Record<string, MessageInitShape<typeof ClusterNodeSetSchema>> = {};
     for (const row of values.spec.nodeSetRows.value) {
-      const nodeSetId = row.name.trim();
-      const hostTypeId = row.hostType.id;
-      const size = Number(row.size);
-      if (!nodeSetId || !hostTypeId || !Number.isFinite(size) || size <= 0) {
-        continue;
-      }
-      nodeSets[nodeSetId] = { baremetalInstanceType: { id: hostTypeId }, size };
+      const nodeSet: MessageInitShape<typeof ClusterNodeSetSchema> = {
+        size: row.size,
+        worker: {
+          case: 'bareMetal',
+          value: { instanceType: { id: row.hostType.id } },
+        },
+      };
+      nodeSets[row.name] = nodeSet;
     }
-    if (Object.keys(nodeSets).length > 0) {
-      spec.nodeSets = nodeSets;
-    }
+    spec.nodeSets = nodeSets;
   }
 
   const podCidr = values.spec.network.podCidr.locked

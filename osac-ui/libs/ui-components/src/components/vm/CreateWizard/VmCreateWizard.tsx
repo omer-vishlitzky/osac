@@ -3,9 +3,12 @@ import { useNavigate } from 'react-router-dom';
 import { PageSection, PageSectionTypes, Wizard, WizardStep } from '@patternfly/react-core';
 import { Formik } from 'formik';
 
-import { ComputeInstanceCatalogItem, ComputeInstanceCatalogItems } from '@osac/types';
-import { useGetResource } from '@osac/ui-components/api/use-resource';
-import { useProvisionComputeInstance } from '@osac/ui-components/api/v1/compute-instance';
+import {
+  ComputeInstanceCatalogItem,
+  ComputeInstanceCatalogItems,
+  ComputeInstances,
+} from '@osac/types';
+import { useCreateResource } from '@osac/ui-components/api/use-resource';
 import { FieldValidationProvider } from '@osac/ui-components/components/Form/FieldValidationContext';
 import LeaveFormConfirmation from '@osac/ui-components/components/Form/LeaveFormConfirmation';
 import { CatalogStep } from '@osac/ui-components/components/ProvisioningWizard/CatalogStep';
@@ -24,31 +27,30 @@ import { VmReviewStep } from './VmReviewStep';
 import { VmStorageStep } from './VmStorageStep';
 
 interface Props {
-  initialCatalogItemId?: string;
+  /** Catalog item snapshot for a catalog-origin launch; omit for list-origin creation. */
+  catalogItem?: ComputeInstanceCatalogItem;
   onClosed: () => void;
 }
 
-const VmCreateWizard = ({ initialCatalogItemId, onClosed }: Props) => {
+const VmCreateWizard = ({ catalogItem, onClosed }: Props) => {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const provision = useProvisionComputeInstance();
-  const catalogItemQuery = useGetResource(
-    ComputeInstanceCatalogItems,
-    { id: initialCatalogItemId ?? '' },
-    { enabled: Boolean(initialCatalogItemId) },
+  const provision = useCreateResource(ComputeInstances);
+  const [selectedCatalogItem, setSelectedCatalogItem] = useState(catalogItem);
+  const includeCatalogStep = !catalogItem;
+  const [activeStep, setActiveStep] = useState<VmWizardStepId>(
+    includeCatalogStep ? 'catalog' : 'general',
   );
-  const [activeStep, setActiveStep] = useState<VmWizardStepId>('catalog');
   const [validationAlert, setValidationAlert] = useState(false);
-  const [selectedCatalogItem, setSelectedCatalogItem] = useState<ComputeInstanceCatalogItem>();
-  const steps = [
-    'catalog',
+  const steps: VmWizardStepId[] = [
+    ...(includeCatalogStep ? (['catalog'] as const) : []),
     'general',
     'configuration',
     'storage',
     'networking',
     'access',
     'review',
-  ] as const;
+  ];
   const stepLabels: Record<VmWizardStepId, string> = {
     catalog: t('Catalog item'),
     general: t('General'),
@@ -65,25 +67,22 @@ const VmCreateWizard = ({ initialCatalogItemId, onClosed }: Props) => {
         return;
       }
       try {
-        const created = await provision.mutateAsync(
-          buildComputeInstanceCreatePayload(
-            values,
-            selectedCatalogItem ?? catalogItemQuery.data?.object,
-          ),
-        );
-        if (created?.id) {
-          navigate(`/vms/${created.id}`);
+        const created = await provision.mutateAsync({
+          object: buildComputeInstanceCreatePayload(values, selectedCatalogItem),
+        });
+        if (created?.object?.id) {
+          navigate(`/vms/${created.object.id}`);
         }
       } catch {
         // Surfaced via provision.error in the footer; nothing further to do here.
       }
     },
-    [catalogItemQuery.data?.object, navigate, provision, selectedCatalogItem],
+    [navigate, provision, selectedCatalogItem],
   );
 
   const initialValues = useMemo(
-    () => getComputeInstanceInitialValues(catalogItemQuery.data?.object),
-    [catalogItemQuery.data?.object],
+    () => getComputeInstanceInitialValues(selectedCatalogItem),
+    [selectedCatalogItem],
   );
   const schema = useMemo(() => buildComputeInstanceStepSchema(activeStep, t), [activeStep, t]);
   const stepHasErrors = useCallback(
@@ -98,7 +97,6 @@ const VmCreateWizard = ({ initialCatalogItemId, onClosed }: Props) => {
       enableReinitialize
       validationSchema={schema}
       onSubmit={handleSubmit}
-      validateOnChange={false}
     >
       <FieldValidationProvider showErrors={validationAlert}>
         <LeaveFormConfirmation />
@@ -120,10 +118,9 @@ const VmCreateWizard = ({ initialCatalogItemId, onClosed }: Props) => {
           >
             {steps.map((step) => (
               <WizardStep key={step} id={step} name={stepLabels[step]}>
-                {step === 'catalog' && (
+                {includeCatalogStep && step === 'catalog' && (
                   <CatalogStep<ComputeInstanceCatalogItem, ComputeInstanceWizardValues>
                     catalogService={ComputeInstanceCatalogItems}
-                    isInitializing={Boolean(initialCatalogItemId) && catalogItemQuery.isPending}
                     getInitialFormValues={getComputeInstanceInitialValues}
                     onCatalogItemSelected={setSelectedCatalogItem}
                   />

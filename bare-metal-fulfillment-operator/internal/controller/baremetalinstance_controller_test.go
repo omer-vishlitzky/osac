@@ -19,12 +19,16 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/go-logr/logr"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -40,12 +44,13 @@ import (
 
 // mockInventoryClient implements inventory.Client for testing
 type mockInventoryClient struct {
-	findFreeHostFunc           func(ctx context.Context, matchExpressions map[string]string) (*inventory.Host, error)
-	assignHostFunc             func(ctx context.Context, inventoryHostID string, bareMetalInstanceID string, labels map[string]string) (*inventory.Host, error)
-	unassignHostFunc           func(ctx context.Context, inventoryHostID, bareMetalInstanceID string, labels []string) error
-	getHostNICsFunc            func(ctx context.Context, inventoryHostID string) ([]inventory.HostNIC, error)
-	getHostNICsCalled          int
-	getHostLogicalPortMACsFunc func(ctx context.Context, inventoryHostID string) (map[string]string, error)
+	findFreeHostFunc             func(ctx context.Context, matchExpressions map[string]string) (*inventory.Host, error)
+	assignHostFunc               func(ctx context.Context, inventoryHostID string, bareMetalInstanceID string, labels map[string]string) (*inventory.Host, error)
+	unassignHostFunc             func(ctx context.Context, inventoryHostID, bareMetalInstanceID string, labels []string) error
+	getHostNICsFunc              func(ctx context.Context, inventoryHostID string) ([]inventory.HostNIC, error)
+	getHostNICsCalled            int
+	getHostLogicalPortMACsFunc   func(ctx context.Context, inventoryHostID string) (map[string]string, error)
+	getHostLogicalPortMACsCalled int
 }
 
 func (m *mockInventoryClient) FindFreeHost(ctx context.Context, matchExpressions map[string]string) (*inventory.Host, error) {
@@ -78,6 +83,7 @@ func (m *mockInventoryClient) GetHostNICs(ctx context.Context, inventoryHostID s
 }
 
 func (m *mockInventoryClient) GetHostLogicalPortMACs(ctx context.Context, inventoryHostID string) (map[string]string, error) {
+	m.getHostLogicalPortMACsCalled++
 	if m.getHostLogicalPortMACsFunc != nil {
 		return m.getHostLogicalPortMACsFunc(ctx, inventoryHostID)
 	}
@@ -90,6 +96,8 @@ type mockManagementClient struct {
 	setPowerStateFunc     func(ctx context.Context, hostID string, target management.PowerState) error
 	triggerRestartFunc    func(ctx context.Context, hostID string) error
 	isRestartCompleteFunc func(ctx context.Context, hostID string) (bool, error)
+	capabilities          management.ProviderCapabilities
+	capabilitiesCalls     int
 }
 
 func (m *mockManagementClient) GetPowerState(ctx context.Context, hostID string) (*management.PowerStatus, error) {
@@ -120,6 +128,11 @@ func (m *mockManagementClient) IsRestartComplete(ctx context.Context, hostID str
 	return true, nil
 }
 
+func (m *mockManagementClient) Capabilities() management.ProviderCapabilities {
+	m.capabilitiesCalls++
+	return m.capabilities
+}
+
 // mockProvisioningProvider implements provisioning.ProvisioningProvider for testing
 type mockProvisioningProvider struct {
 	triggerProvisionFunc     func(ctx context.Context, resource client.Object) (*provisioning.ProvisionResult, error)
@@ -127,6 +140,54 @@ type mockProvisioningProvider struct {
 	triggerDeprovisionFunc   func(ctx context.Context, resource client.Object, provisionJobs []opv1alpha1.JobStatus) (*provisioning.DeprovisionResult, error)
 	getDeprovisionStatusFunc func(ctx context.Context, resource client.Object, jobID string) (provisioning.ProvisionStatus, error)
 	nameFunc                 func() string
+}
+
+type oneShotGetErrorReader struct {
+	client.Reader
+	key           client.ObjectKey
+	err           error
+	returnedError bool
+}
+
+// staleBMIReadClient serves one old BMI snapshot while all writes go to envtest.
+type staleBMIReadClient struct {
+	client.Client
+	snapshot *v1alpha1.BareMetalInstance
+}
+
+// gvkRestoringClient mimics the informer cache reader, which restores TypeMeta
+// on Get; direct API reads leave it empty.
+type gvkRestoringClient struct {
+	client.Client
+}
+
+func (c *gvkRestoringClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if err := c.Client.Get(ctx, key, obj, opts...); err != nil {
+		return err
+	}
+	if bmi, ok := obj.(*v1alpha1.BareMetalInstance); ok {
+		bmi.TypeMeta = metav1.TypeMeta{Kind: "BareMetalInstance", APIVersion: v1alpha1.GroupVersion.String()}
+	}
+	return nil
+}
+
+func (c *staleBMIReadClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if bmi, ok := obj.(*v1alpha1.BareMetalInstance); ok && c.snapshot != nil && key == client.ObjectKeyFromObject(c.snapshot) {
+		c.snapshot.DeepCopyInto(bmi)
+		c.snapshot = nil
+		return nil
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func (r *oneShotGetErrorReader) Get(
+	ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption,
+) error {
+	if !r.returnedError && key == r.key {
+		r.returnedError = true
+		return r.err
+	}
+	return r.Reader.Get(ctx, key, obj, opts...)
 }
 
 func (m *mockProvisioningProvider) TriggerProvision(ctx context.Context, resource client.Object) (*provisioning.ProvisionResult, error) {
@@ -212,9 +273,7 @@ var _ = Describe("BareMetalInstance Controller", func() {
 			mockInvClient,
 			mockMgmtClient,
 			mockProvProvider,
-			nil,
-			nil,
-			nil,
+			false,
 			0,
 			0,
 			0,
@@ -232,9 +291,7 @@ var _ = Describe("BareMetalInstance Controller", func() {
 					mockInvClient,
 					mockMgmtClient,
 					mockProvProvider,
-					nil,
-					nil,
-					nil,
+					false,
 					-1*time.Second,
 					0,
 					-5*time.Second,
@@ -260,9 +317,7 @@ var _ = Describe("BareMetalInstance Controller", func() {
 					mockInvClient,
 					mockMgmtClient,
 					mockProvProvider,
-					nil,
-					nil,
-					nil,
+					false,
 					45*time.Second,
 					2*time.Second,
 					15*time.Second,
@@ -308,7 +363,7 @@ var _ = Describe("BareMetalInstance Controller", func() {
 
 			// A reconcile that started before Delete can finish provisioning later.
 			// Preserve the provider job history for cleanup, but suppress its stale Ready phase.
-			lateStatus := v1alpha1.BareMetalInstanceStatus{
+			instance.Status = v1alpha1.BareMetalInstanceStatus{
 				Phase: v1alpha1.BareMetalInstancePhaseReady,
 				ProvisioningJobs: []opv1alpha1.JobStatus{{
 					JobID: "provision-in-flight", Type: opv1alpha1.JobTypeProvision,
@@ -316,13 +371,507 @@ var _ = Describe("BareMetalInstance Controller", func() {
 				}},
 			}
 			reconciler.Client = k8sClient
-			Expect(reconciler.updateStatusWithRetry(ctx, client.ObjectKeyFromObject(instance), lateStatus)).To(Succeed())
+			Expect(reconciler.updateStatusWithRetry(ctx, instance, nil)).To(Succeed())
 
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(instance), latest)).To(Succeed())
 			Expect(latest.Status.Phase).To(Equal(v1alpha1.BareMetalInstancePhaseDeleting))
 			Expect(latest.Status.ProvisioningJobs).To(HaveLen(1))
 			Expect(latest.Status.ProvisioningJobs[0].JobID).To(Equal("provision-in-flight"))
 		})
+
+		It("preserves newer job results when a same-UID status write conflicts", func() {
+			instance := &v1alpha1.BareMetalInstance{
+				ObjectMeta: metav1.ObjectMeta{GenerateName: "deprovision-status-conflict-", Namespace: namespace},
+				Spec: v1alpha1.BareMetalInstanceSpec{
+					ExternalHostID: "test-host",
+					Selector:       v1alpha1.HostSelectorSpec{HostSelector: map[string]string{"type": hostType}},
+					TemplateID:     "test_template",
+				},
+			}
+			Expect(k8sClient.Create(ctx, instance)).To(Succeed())
+			DeferCleanup(k8sClient.Delete, instance)
+			key := client.ObjectKeyFromObject(instance)
+			job := opv1alpha1.JobStatus{
+				JobID: "in-progress", Type: opv1alpha1.JobTypeDeprovision, State: opv1alpha1.JobStatePending,
+				Timestamp: metav1.NewTime(time.Now().UTC().Truncate(time.Second)),
+			}
+			instance.Status.ProvisioningJobs = []opv1alpha1.JobStatus{job}
+			Expect(k8sClient.Status().Update(ctx, instance)).To(Succeed())
+			job = instance.Status.ProvisioningJobs[0]
+			previousJobs := instance.Status.DeepCopy().ProvisioningJobs
+			fresh := instance.DeepCopy()
+			fresh.Status.ProvisioningJobs[0].State = opv1alpha1.JobStateSucceeded
+			newJob := job
+			newJob.JobID = "already-recorded"
+			fresh.Status.ProvisioningJobs = append(fresh.Status.ProvisioningJobs, newJob)
+			instance.Status.ProvisioningJobs[0].State = opv1alpha1.JobStateRunning
+			localJob := job
+			localJob.JobID = "locally-recorded"
+			instance.Status.ProvisioningJobs = append(instance.Status.ProvisioningJobs, localJob)
+
+			var writes int
+			reconciler.APIReader = k8sClient
+			mockK8sClient.statusUpdateFunc = func(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				writes++
+				if writes == 1 {
+					Expect(k8sClient.Status().Update(ctx, fresh)).To(Succeed())
+				}
+				err := k8sClient.Status().Update(ctx, obj, opts...)
+				if writes == 1 {
+					Expect(apierrors.IsConflict(err)).To(BeTrue())
+				}
+				return err
+			}
+			Expect(reconciler.updateStatusWithRetry(ctx, instance, previousJobs)).To(Succeed())
+			Expect(writes).To(Equal(2))
+			persisted := &v1alpha1.BareMetalInstance{}
+			Expect(k8sClient.Get(ctx, key, persisted)).To(Succeed())
+			Expect(persisted.Status.ProvisioningJobs).To(Equal(append(fresh.Status.ProvisioningJobs, localJob)))
+		})
+	})
+
+	It("ignores stale deletion work and status for a replaced BareMetalInstance UID", func() {
+		deletingAt := metav1.Now()
+		replacement := &v1alpha1.BareMetalInstance{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "replaced-deleting-bmi", Namespace: namespace, UID: "replacement-uid",
+				DeletionTimestamp: &deletingAt,
+				Finalizers:        []string{BareMetalInstanceManagementFinalizer},
+			},
+			Spec: v1alpha1.BareMetalInstanceSpec{ExternalHostID: "test-host", TemplateID: "test_template"},
+		}
+		old := replacement.DeepCopy()
+		old.UID = "original-uid"
+		old.Status.Phase = v1alpha1.BareMetalInstancePhaseDeleting
+		apiClient := fake.NewClientBuilder().WithScheme(k8sClient.Scheme()).
+			WithStatusSubresource(replacement).WithObjects(replacement).Build()
+		reconciler.Client = &staleBMIReadClient{Client: apiClient, snapshot: old}
+		reconciler.APIReader = apiClient
+		launches := 0
+		reconciler.ProvisioningProvider = &mockProvisioningProvider{
+			triggerDeprovisionFunc: func(context.Context, client.Object, []opv1alpha1.JobStatus) (*provisioning.DeprovisionResult, error) {
+				launches++
+				return &provisioning.DeprovisionResult{Action: provisioning.DeprovisionSkipped}, nil
+			},
+		}
+
+		key := client.ObjectKeyFromObject(replacement)
+		_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(launches).To(BeZero())
+		Expect(reconciler.updateStatusWithRetry(ctx, old, nil)).To(Succeed())
+		persisted := &v1alpha1.BareMetalInstance{}
+		Expect(apiClient.Get(ctx, key, persisted)).To(Succeed())
+		Expect(persisted.UID).To(Equal(replacement.UID))
+		Expect(persisted.Status).To(Equal(replacement.Status))
+	})
+
+	DescribeTable("deprovisioning with a stale informer read",
+		func(name string, retryFailedJob bool) {
+			bmi := &v1alpha1.BareMetalInstance{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: name, Namespace: namespace,
+					Finalizers: []string{BareMetalInstanceManagementFinalizer, BareMetalInstanceInventoryFinalizer},
+				},
+				Spec: v1alpha1.BareMetalInstanceSpec{
+					ExternalHostID: "test-host",
+					Selector:       v1alpha1.HostSelectorSpec{HostSelector: map[string]string{"type": hostType}},
+					TemplateID:     "test_template",
+				},
+			}
+			Expect(k8sClient.Create(ctx, bmi)).To(Succeed())
+			key := client.ObjectKeyFromObject(bmi)
+			DeferCleanup(func(cleanupCtx context.Context) {
+				remaining := &v1alpha1.BareMetalInstance{}
+				if err := k8sClient.Get(cleanupCtx, key, remaining); !apierrors.IsNotFound(err) {
+					Expect(err).NotTo(HaveOccurred())
+					remaining.Finalizers = nil
+					Expect(k8sClient.Update(cleanupCtx, remaining)).To(Succeed())
+					Expect(client.IgnoreNotFound(k8sClient.Delete(cleanupCtx, remaining))).To(Succeed())
+				}
+			})
+			history := []opv1alpha1.JobStatus{{
+				JobID: "provision", Type: opv1alpha1.JobTypeProvision, State: opv1alpha1.JobStateSucceeded,
+				Timestamp: metav1.NewTime(time.Now().Add(-2 * time.Hour).Truncate(time.Second)),
+			}}
+			if retryFailedJob {
+				history = append(history, opv1alpha1.JobStatus{
+					JobID: "failed-attempt", Type: opv1alpha1.JobTypeDeprovision, State: opv1alpha1.JobStateFailed,
+					Timestamp: metav1.NewTime(time.Now().Add(-time.Hour).Truncate(time.Second)), BlockDeletionOnFailure: true,
+				})
+			}
+			bmi.Status.ProvisioningJobs = history
+			Expect(k8sClient.Status().Update(ctx, bmi)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, bmi)).To(Succeed())
+			readBMI := func() *v1alpha1.BareMetalInstance {
+				latest := &v1alpha1.BareMetalInstance{}
+				Expect(k8sClient.Get(ctx, key, latest)).To(Succeed())
+				return latest
+			}
+			beforeLaunch := readBMI()
+			Expect(beforeLaunch.DeletionTimestamp.IsZero()).To(BeFalse())
+			Expect(beforeLaunch.Status.ProvisioningJobs).To(Equal(history))
+
+			cachedClient := &staleBMIReadClient{Client: k8sClient}
+			reconciler.Client = cachedClient
+			reconciler.APIReader = k8sClient
+			launches := 0
+			var polledJobs []string
+			state := opv1alpha1.JobStateRunning
+			reconciler.ProvisioningProvider = &mockProvisioningProvider{
+				triggerDeprovisionFunc: func(context.Context, client.Object, []opv1alpha1.JobStatus) (*provisioning.DeprovisionResult, error) {
+					launches++
+					return &provisioning.DeprovisionResult{
+						Action: provisioning.DeprovisionTriggered, JobID: fmt.Sprintf("deprovision-%d", launches), BlockDeletionOnFailure: true,
+					}, nil
+				},
+				getDeprovisionStatusFunc: func(_ context.Context, _ client.Object, jobID string) (provisioning.ProvisionStatus, error) {
+					polledJobs = append(polledJobs, jobID)
+					return provisioning.ProvisionStatus{State: state}, nil
+				},
+			}
+			inventoryAttempts := 0
+			inventoryErr := errors.New("inventory temporarily unavailable")
+			mockInvClient.unassignHostFunc = func(_ context.Context, hostID, ownerID string, _ []string) error {
+				Expect(hostID).To(Equal(bmi.Spec.ExternalHostID))
+				Expect(ownerID).To(Equal(string(bmi.UID)))
+				inventoryAttempts++
+				if inventoryAttempts == 1 {
+					return inventoryErr
+				}
+				return nil
+			}
+
+			req := ctrl.Request{NamespacedName: key}
+			result, err := reconciler.Reconcile(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(reconciler.ProvisionPollIntervalDuration))
+			Expect(launches).To(Equal(1))
+			Expect(polledJobs).To(BeEmpty())
+			persisted := readBMI()
+			Expect(persisted.ResourceVersion).NotTo(Equal(beforeLaunch.ResourceVersion))
+			jobs := persisted.Status.ProvisioningJobs
+			Expect(jobs).To(HaveLen(len(history) + 1))
+			Expect(jobs[:len(history)]).To(Equal(history))
+			Expect(jobs[len(history)].JobID).To(Equal("deprovision-1"))
+			Expect(jobs[len(history)].State).To(Equal(opv1alpha1.JobStatePending))
+
+			cachedClient.snapshot = beforeLaunch
+			result, err = reconciler.Reconcile(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cachedClient.snapshot).To(BeNil())
+			Expect(launches).To(Equal(1), "a persisted deprovision attempt must not be launched again after a stale cache read")
+			Expect(polledJobs).To(Equal([]string{"deprovision-1"}))
+			Expect(result.RequeueAfter).To(Equal(reconciler.ProvisionPollIntervalDuration))
+			Expect(inventoryAttempts).To(BeZero())
+			persisted = readBMI()
+			Expect(persisted.Finalizers).To(ConsistOf(BareMetalInstanceManagementFinalizer, BareMetalInstanceInventoryFinalizer))
+			jobs[len(history)].State = opv1alpha1.JobStateRunning
+			jobs[len(history)].Message = ""
+			Expect(persisted.Status.ProvisioningJobs).To(Equal(jobs))
+
+			state = opv1alpha1.JobStateSucceeded
+			_, err = reconciler.Reconcile(ctx, req)
+			Expect(err).To(MatchError(inventoryErr))
+			persisted = readBMI()
+			Expect(persisted.Finalizers).To(ConsistOf(BareMetalInstanceInventoryFinalizer))
+			jobs[len(history)].State = opv1alpha1.JobStateSucceeded
+			Expect(persisted.Status.ProvisioningJobs).To(Equal(jobs))
+
+			result, err = reconciler.Reconcile(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.IsZero()).To(BeTrue())
+			Expect(launches).To(Equal(1))
+			Expect(polledJobs).To(Equal([]string{"deprovision-1", "deprovision-1"}))
+			Expect(inventoryAttempts).To(Equal(2))
+			Expect(apierrors.IsNotFound(k8sClient.Get(ctx, key, &v1alpha1.BareMetalInstance{}))).To(BeTrue())
+		},
+		Entry("polls the persisted initial attempt", "stale-deprovision-initial", false),
+		Entry("polls the persisted retry and keeps the failed attempt", "stale-deprovision-retry", true),
+	)
+
+	DescribeTable("deletion with an earlier recorded deprovision job",
+		func(newestState opv1alpha1.JobState, managementPending bool) {
+			const hold = "test.example/hold"
+			finalizers := []string{BareMetalInstanceInventoryFinalizer, hold}
+			if managementPending {
+				finalizers = append(finalizers, BareMetalInstanceManagementFinalizer)
+			}
+			bmi := &v1alpha1.BareMetalInstance{
+				ObjectMeta: metav1.ObjectMeta{GenerateName: "recorded-deprovision-", Namespace: namespace, Finalizers: finalizers},
+				Spec: v1alpha1.BareMetalInstanceSpec{
+					ExternalHostID: "test-host",
+					Selector:       v1alpha1.HostSelectorSpec{HostSelector: map[string]string{"type": hostType}},
+					TemplateID:     "test_template",
+				},
+			}
+			Expect(k8sClient.Create(ctx, bmi)).To(Succeed())
+			key := client.ObjectKeyFromObject(bmi)
+			DeferCleanup(func(cleanupCtx context.Context) {
+				remaining := &v1alpha1.BareMetalInstance{}
+				Expect(k8sClient.Get(cleanupCtx, key, remaining)).To(Succeed())
+				remaining.Finalizers = nil
+				Expect(k8sClient.Update(cleanupCtx, remaining)).To(Succeed())
+				Expect(client.IgnoreNotFound(k8sClient.Delete(cleanupCtx, remaining))).To(Succeed())
+			})
+			bmi.Status.ProvisioningJobs = []opv1alpha1.JobStatus{
+				{JobID: "earlier", Type: opv1alpha1.JobTypeDeprovision, State: opv1alpha1.JobStateRunning,
+					Timestamp: metav1.NewTime(time.Now().Add(-2 * time.Hour)), BlockDeletionOnFailure: true},
+				{JobID: "newest", Type: opv1alpha1.JobTypeDeprovision, State: newestState,
+					Timestamp: metav1.NewTime(time.Now().Add(-time.Hour)), BlockDeletionOnFailure: true},
+			}
+			Expect(k8sClient.Status().Update(ctx, bmi)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, bmi)).To(Succeed())
+			reconciler.APIReader = k8sClient
+			state := opv1alpha1.JobStateRunning
+			var polls []string
+			launches, releases := 0, 0
+			reconciler.ProvisioningProvider = &mockProvisioningProvider{
+				getDeprovisionStatusFunc: func(_ context.Context, _ client.Object, jobID string) (provisioning.ProvisionStatus, error) {
+					polls = append(polls, jobID)
+					return provisioning.ProvisionStatus{State: state}, nil
+				},
+				triggerDeprovisionFunc: func(context.Context, client.Object, []opv1alpha1.JobStatus) (*provisioning.DeprovisionResult, error) {
+					launches++
+					return &provisioning.DeprovisionResult{Action: provisioning.DeprovisionTriggered, JobID: "retry"}, nil
+				},
+			}
+			mockInvClient.unassignHostFunc = func(context.Context, string, string, []string) error {
+				releases++
+				return nil
+			}
+
+			req := ctrl.Request{NamespacedName: key}
+			result, err := reconciler.Reconcile(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(launches).To(BeZero(), "retry must wait for the earlier recorded job")
+			Expect(releases).To(BeZero(), "inventory release must wait for the earlier recorded job")
+			Expect(polls).To(Equal([]string{"earlier"}))
+			Expect(result.RequeueAfter).To(Equal(reconciler.ProvisionPollIntervalDuration))
+			persisted := &v1alpha1.BareMetalInstance{}
+			Expect(k8sClient.Get(ctx, key, persisted)).To(Succeed())
+			Expect(persisted.Finalizers).To(ConsistOf(finalizers))
+
+			state = opv1alpha1.JobStateFailed
+			_, err = reconciler.Reconcile(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, key, persisted)).To(Succeed())
+			Expect(polls).To(Equal([]string{"earlier", "earlier"}))
+			jobs := persisted.Status.ProvisioningJobs
+			Expect(jobs[0].JobID).To(Equal("earlier"))
+			Expect(jobs[0].State).To(Equal(opv1alpha1.JobStateFailed))
+			Expect(jobs[1].JobID).To(Equal("newest"))
+			Expect(jobs[1].State).To(Equal(newestState))
+			if newestState == opv1alpha1.JobStateFailed {
+				Expect(launches).To(Equal(1))
+				Expect(releases).To(BeZero())
+				Expect(jobs).To(HaveLen(3))
+				Expect(jobs[2].JobID).To(Equal("retry"))
+				Expect(persisted.Finalizers).To(ConsistOf(finalizers))
+			} else {
+				Expect(launches).To(BeZero())
+				Expect(releases).To(Equal(1))
+				Expect(persisted.Finalizers).To(ConsistOf(hold))
+				cond := meta.FindStatusCondition(persisted.Status.Conditions, string(v1alpha1.HostConditionDeprovisionTemplateComplete))
+				if managementPending {
+					Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+				} else {
+					// No lifecycle run replaces the gate's waiting condition.
+					Expect(cond.Message).To(Equal("Recorded deprovision jobs finished"))
+				}
+			}
+		},
+		Entry("waits before management and inventory cleanup", opv1alpha1.JobStateSucceeded, true),
+		Entry("waits before retrying the newest failure", opv1alpha1.JobStateFailed, true),
+		Entry("waits when only the inventory finalizer remains", opv1alpha1.JobStateSucceeded, false),
+	)
+
+	It("records the newest deprovision job while waiting for an earlier one", func() {
+		const hold = "test.example/hold"
+		bmi := &v1alpha1.BareMetalInstance{
+			ObjectMeta: metav1.ObjectMeta{
+				GenerateName: "gate-polls-newest-",
+				Namespace:    namespace,
+				Finalizers:   []string{BareMetalInstanceInventoryFinalizer, BareMetalInstanceManagementFinalizer, hold},
+			},
+			Spec: v1alpha1.BareMetalInstanceSpec{
+				ExternalHostID: "test-host",
+				Selector:       v1alpha1.HostSelectorSpec{HostSelector: map[string]string{"type": hostType}},
+				TemplateID:     "test_template",
+			},
+		}
+		Expect(k8sClient.Create(ctx, bmi)).To(Succeed())
+		key := client.ObjectKeyFromObject(bmi)
+		DeferCleanup(func(cleanupCtx context.Context) {
+			remaining := &v1alpha1.BareMetalInstance{}
+			Expect(k8sClient.Get(cleanupCtx, key, remaining)).To(Succeed())
+			remaining.Finalizers = nil
+			Expect(k8sClient.Update(cleanupCtx, remaining)).To(Succeed())
+			Expect(client.IgnoreNotFound(k8sClient.Delete(cleanupCtx, remaining))).To(Succeed())
+		})
+		bmi.Status.ProvisioningJobs = []opv1alpha1.JobStatus{
+			{JobID: "earlier", Type: opv1alpha1.JobTypeDeprovision, State: opv1alpha1.JobStateRunning,
+				Timestamp: metav1.NewTime(time.Now().Add(-2 * time.Hour)), BlockDeletionOnFailure: true},
+			{JobID: "newest", Type: opv1alpha1.JobTypeDeprovision, State: opv1alpha1.JobStateRunning,
+				Timestamp: metav1.NewTime(time.Now().Add(-time.Hour)), BlockDeletionOnFailure: true},
+		}
+		Expect(k8sClient.Status().Update(ctx, bmi)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, bmi)).To(Succeed())
+		reconciler.APIReader = k8sClient
+		var polls []string
+		launches, releases := 0, 0
+		newestPolled := false
+		earlierRunning := true
+		reconciler.ProvisioningProvider = &mockProvisioningProvider{
+			getDeprovisionStatusFunc: func(_ context.Context, _ client.Object, jobID string) (provisioning.ProvisionStatus, error) {
+				polls = append(polls, jobID)
+				switch jobID {
+				case "earlier":
+					if earlierRunning {
+						return provisioning.ProvisionStatus{State: opv1alpha1.JobStateRunning}, nil
+					}
+					return provisioning.ProvisionStatus{State: opv1alpha1.JobStateFailed}, nil
+				case "newest":
+					// Succeeded on the first observation; a later poll would
+					// only see a purged job with an unknown outcome.
+					if !newestPolled {
+						newestPolled = true
+						return provisioning.ProvisionStatus{State: opv1alpha1.JobStateSucceeded}, nil
+					}
+					return provisioning.ProvisionStatus{State: opv1alpha1.JobStateUnknown, Message: "purged"}, nil
+				}
+				return provisioning.ProvisionStatus{}, nil
+			},
+			triggerDeprovisionFunc: func(context.Context, client.Object, []opv1alpha1.JobStatus) (*provisioning.DeprovisionResult, error) {
+				launches++
+				return &provisioning.DeprovisionResult{Action: provisioning.DeprovisionTriggered, JobID: "retry"}, nil
+			},
+		}
+		mockInvClient.unassignHostFunc = func(context.Context, string, string, []string) error {
+			releases++
+			return nil
+		}
+
+		req := ctrl.Request{NamespacedName: key}
+		_, err := reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		// The gate must observe the newest job too while it holds on the earlier one.
+		Expect(polls).To(Equal([]string{"earlier", "newest"}))
+		persisted := &v1alpha1.BareMetalInstance{}
+		Expect(k8sClient.Get(ctx, key, persisted)).To(Succeed())
+		Expect(persisted.Status.ProvisioningJobs[1].State).To(Equal(opv1alpha1.JobStateSucceeded))
+		Expect(launches).To(BeZero())
+		Expect(releases).To(BeZero())
+
+		// The earlier job finishes: the recorded success lets the lifecycle
+		// finish without polling the now-purged newest job again.
+		earlierRunning = false
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(polls).To(Equal([]string{"earlier", "newest", "earlier"}))
+		Expect(launches).To(BeZero())
+		Expect(releases).To(Equal(1))
+		Expect(k8sClient.Get(ctx, key, persisted)).To(Succeed())
+		Expect(persisted.Finalizers).To(ConsistOf(hold))
+	})
+
+	It("preserves a confirmed teardown completion when inventory release retries", func() {
+		const hold = "test.example/hold"
+		bmi := &v1alpha1.BareMetalInstance{
+			ObjectMeta: metav1.ObjectMeta{
+				GenerateName: "teardown-done-unassign-retry-",
+				Namespace:    namespace,
+				Finalizers:   []string{BareMetalInstanceInventoryFinalizer, BareMetalInstanceManagementFinalizer, hold},
+			},
+			Spec: v1alpha1.BareMetalInstanceSpec{
+				ExternalHostID: "test-host",
+				Selector:       v1alpha1.HostSelectorSpec{HostSelector: map[string]string{"type": hostType}},
+				TemplateID:     "test_template",
+			},
+		}
+		Expect(k8sClient.Create(ctx, bmi)).To(Succeed())
+		key := client.ObjectKeyFromObject(bmi)
+		DeferCleanup(func(cleanupCtx context.Context) {
+			remaining := &v1alpha1.BareMetalInstance{}
+			Expect(k8sClient.Get(cleanupCtx, key, remaining)).To(Succeed())
+			remaining.Finalizers = nil
+			Expect(k8sClient.Update(cleanupCtx, remaining)).To(Succeed())
+			Expect(client.IgnoreNotFound(k8sClient.Delete(cleanupCtx, remaining))).To(Succeed())
+		})
+		bmi.Status.ProvisioningJobs = []opv1alpha1.JobStatus{
+			{JobID: "newest", Type: opv1alpha1.JobTypeDeprovision, State: opv1alpha1.JobStateSucceeded,
+				Timestamp: metav1.NewTime(time.Now().Add(-time.Hour)), BlockDeletionOnFailure: true},
+		}
+		Expect(k8sClient.Status().Update(ctx, bmi)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, bmi)).To(Succeed())
+		reconciler.APIReader = k8sClient
+		unassignAttempts := 0
+		unassignErr := errors.New("inventory unavailable")
+		mockInvClient.unassignHostFunc = func(context.Context, string, string, []string) error {
+			unassignAttempts++
+			if unassignAttempts == 1 {
+				return unassignErr
+			}
+			return nil
+		}
+
+		req := ctrl.Request{NamespacedName: key}
+		_, err := reconciler.Reconcile(ctx, req)
+		// Teardown completed; the inventory release failed and is retried.
+		Expect(err).To(MatchError(unassignErr))
+		persisted := &v1alpha1.BareMetalInstance{}
+		Expect(k8sClient.Get(ctx, key, persisted)).To(Succeed())
+		Expect(persisted.IsStatusConditionTrue(v1alpha1.HostConditionDeprovisionTemplateComplete)).To(BeTrue())
+
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(unassignAttempts).To(Equal(2))
+		Expect(k8sClient.Get(ctx, key, persisted)).To(Succeed())
+		cond := persisted.GetStatusCondition(v1alpha1.HostConditionDeprovisionTemplateComplete)
+		Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+		Expect(cond.Message).To(Equal("Deprovision job completed successfully"))
+		Expect(persisted.Finalizers).To(ConsistOf(hold))
+	})
+
+	It("keeps the resource Kind when refreshing a deleting BareMetalInstance", func() {
+		const hold = "test.example/hold"
+		bmi := &v1alpha1.BareMetalInstance{
+			ObjectMeta: metav1.ObjectMeta{
+				GenerateName: "deletion-kind-",
+				Namespace:    namespace,
+				Finalizers:   []string{BareMetalInstanceInventoryFinalizer, BareMetalInstanceManagementFinalizer, hold},
+			},
+			Spec: v1alpha1.BareMetalInstanceSpec{
+				ExternalHostID: "test-host",
+				Selector:       v1alpha1.HostSelectorSpec{HostSelector: map[string]string{"type": hostType}},
+				TemplateID:     "test_template",
+			},
+		}
+		Expect(k8sClient.Create(ctx, bmi)).To(Succeed())
+		key := client.ObjectKeyFromObject(bmi)
+		DeferCleanup(func(cleanupCtx context.Context) {
+			remaining := &v1alpha1.BareMetalInstance{}
+			Expect(k8sClient.Get(cleanupCtx, key, remaining)).To(Succeed())
+			remaining.Finalizers = nil
+			Expect(k8sClient.Update(cleanupCtx, remaining)).To(Succeed())
+			Expect(client.IgnoreNotFound(k8sClient.Delete(cleanupCtx, remaining))).To(Succeed())
+		})
+		Expect(k8sClient.Delete(ctx, bmi)).To(Succeed())
+		reconciler.Client = &gvkRestoringClient{Client: k8sClient}
+		reconciler.APIReader = k8sClient
+		var capturedKind string
+		reconciler.ProvisioningProvider = &mockProvisioningProvider{
+			triggerDeprovisionFunc: func(_ context.Context, resource client.Object, _ []opv1alpha1.JobStatus) (*provisioning.DeprovisionResult, error) {
+				capturedKind = resource.GetObjectKind().GroupVersionKind().Kind
+				return &provisioning.DeprovisionResult{Action: provisioning.DeprovisionTriggered, JobID: "102"}, nil
+			},
+		}
+
+		_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+		// The AAP provider derives the deprovision template name from the
+		// Kind; the uncached deletion re-read must not lose it.
+		Expect(capturedKind).To(Equal("BareMetalInstance"))
 	})
 
 	Describe("reconcileInventory", func() {
@@ -415,6 +964,34 @@ var _ = Describe("BareMetalInstance Controller", func() {
 				Expect(result).To(Equal(ctrl.Result{}))
 				Expect(updateCalled).To(BeTrue())
 			})
+
+			It("selects by the type selector, then reads the selected port MAC after assignment", func() {
+				reconciler.NetworkingEnabled = true
+				bareMetalInstance.Spec.NetworkAttachments = []v1alpha1.BareMetalNetworkAttachment{{
+					SubnetRef: "subnet-1", Interface: "data-0", Primary: true,
+				}}
+				mockInvClient.findFreeHostFunc = func(_ context.Context, selector map[string]string) (*inventory.Host, error) {
+					Expect(selector).To(Equal(map[string]string{"type": hostType}))
+					return &inventory.Host{InventoryHostID: "host-from-selector", Name: "host-a"}, nil
+				}
+				mockInvClient.getHostLogicalPortMACsFunc = func(_ context.Context, hostID string) (map[string]string, error) {
+					Expect(hostID).To(Equal("host-from-selector"))
+					return map[string]string{"data-0": "AA-BB-CC-DD-EE-FF"}, nil
+				}
+				mockInvClient.assignHostFunc = func(_ context.Context, hostID, _ string, _ map[string]string) (*inventory.Host, error) {
+					return &inventory.Host{InventoryHostID: hostID, Name: "host-a", HostClass: hostClass, Available: true}, nil
+				}
+				mockK8sClient.updateFunc = func(_ context.Context, _ client.Object, _ ...client.UpdateOption) error { return nil }
+
+				_, err := reconciler.reconcileInventory(ctx, bareMetalInstance)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(mockInvClient.getHostLogicalPortMACsCalled).To(BeZero(), "candidate selection does not inspect MACs")
+
+				_, err = reconciler.reconcileInventory(ctx, bareMetalInstance)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(mockInvClient.getHostLogicalPortMACsCalled).To(Equal(1), "the selected host MAC is read after assignment")
+				Expect(networkAttachmentStatusFor(bareMetalInstance, "subnet-1").MACAddress).To(Equal("aa:bb:cc:dd:ee:ff"))
+			})
 		})
 
 		Context("when selector overrides default managedBy and provisionState", func() {
@@ -493,6 +1070,118 @@ var _ = Describe("BareMetalInstance Controller", func() {
 				Expect(err).NotTo(HaveOccurred())
 				Expect(result).To(Equal(ctrl.Result{}))
 				Expect(bareMetalInstance.Status.Phase).To(Equal(v1alpha1.BareMetalInstancePhaseProgressing))
+			})
+
+			It("records the selected interface MAC after assignment without filtering candidates", func() {
+				reconciler.NetworkingEnabled = true
+				bareMetalInstance.Spec.NetworkAttachments = []v1alpha1.BareMetalNetworkAttachment{{
+					SubnetRef: "subnet-1", Interface: "data-0", Primary: true,
+				}}
+				mockInvClient.getHostLogicalPortMACsFunc = func(_ context.Context, hostID string) (map[string]string, error) {
+					Expect(hostID).To(Equal("host-xyz-456"))
+					return map[string]string{"data-0": "AA-BB-CC-DD-EE-FF", "data-1": "00:11:22:33:44:55"}, nil
+				}
+				mockInvClient.assignHostFunc = func(_ context.Context, _, _ string, _ map[string]string) (*inventory.Host, error) {
+					return &inventory.Host{InventoryHostID: "host-xyz-456", Name: "host-a", HostClass: hostClass, Available: true}, nil
+				}
+				mockK8sClient.updateFunc = func(_ context.Context, obj client.Object, _ ...client.UpdateOption) error {
+					updated := obj.(*v1alpha1.BareMetalInstance)
+					Expect(updated.Spec.HostClass).To(Equal(hostClass))
+					Expect(updated.Spec.ExternalHostName).To(Equal("host-a"))
+					return nil
+				}
+
+				_, err := reconciler.reconcileInventory(ctx, bareMetalInstance)
+
+				Expect(err).NotTo(HaveOccurred())
+				Expect(bareMetalInstance.Spec.ExternalHostName).To(Equal("host-a"))
+				Expect(bareMetalInstance.Status.NetworkAttachmentStatuses).To(ConsistOf(v1alpha1.BareMetalNetworkAttachmentStatus{
+					SubnetRef: "subnet-1", Interface: "data-0", MACAddress: "aa:bb:cc:dd:ee:ff", Primary: true,
+				}))
+			})
+
+			It("keeps the host assigned after a terminal selected-port MAC failure", func() {
+				reconciler.NetworkingEnabled = true
+				bareMetalInstance.Spec.NetworkAttachments = []v1alpha1.BareMetalNetworkAttachment{{
+					SubnetRef: "subnet-1", Interface: "data-0", Primary: true,
+				}}
+				bareMetalInstance.Spec.ExternalHostID = "host-xyz-456"
+				bareMetalInstance.Spec.TemplateID = shared.OsacNoopTemplate
+				bareMetalInstance.Name = ""
+				bareMetalInstance.GenerateName = "selected-mac-failure-"
+				bareMetalInstance.UID = ""
+				Expect(k8sClient.Create(ctx, bareMetalInstance)).To(Succeed())
+				DeferCleanup(func(cleanupCtx context.Context) {
+					latest := &v1alpha1.BareMetalInstance{}
+					if err := k8sClient.Get(cleanupCtx, client.ObjectKeyFromObject(bareMetalInstance), latest); err == nil {
+						latest.Finalizers = nil
+						Expect(k8sClient.Update(cleanupCtx, latest)).To(Succeed())
+						Expect(k8sClient.Delete(cleanupCtx, latest)).To(Succeed())
+					} else {
+						Expect(apierrors.IsNotFound(err)).To(BeTrue())
+					}
+				})
+				mockInvClient.getHostLogicalPortMACsFunc = func(_ context.Context, _ string) (map[string]string, error) {
+					return map[string]string{"data-0": "not-a-mac"}, nil
+				}
+				unassignCalls := 0
+				mockInvClient.unassignHostFunc = func(_ context.Context, _, _ string, _ []string) error {
+					unassignCalls++
+					return nil
+				}
+				assignCalls := 0
+				mockInvClient.assignHostFunc = func(_ context.Context, _, _ string, _ map[string]string) (*inventory.Host, error) {
+					assignCalls++
+					return &inventory.Host{InventoryHostID: "host-xyz-456", Name: "host-a", HostClass: hostClass, Available: true}, nil
+				}
+				managementCalls := 0
+				mockMgmtClient.getPowerStateFunc = func(_ context.Context, _ string) (*management.PowerStatus, error) {
+					managementCalls++
+					return &management.PowerStatus{State: management.PowerOff}, nil
+				}
+				mockMgmtClient.setPowerStateFunc = func(_ context.Context, _ string, _ management.PowerState) error {
+					managementCalls++
+					return nil
+				}
+				mockMgmtClient.triggerRestartFunc = func(_ context.Context, _ string) error {
+					managementCalls++
+					return nil
+				}
+				mockMgmtClient.isRestartCompleteFunc = func(_ context.Context, _ string) (bool, error) {
+					managementCalls++
+					return true, nil
+				}
+				recorder := events.NewFakeRecorder(1)
+				reconciler.EventRecorder = recorder
+
+				request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(bareMetalInstance)}
+				result, err := reconciler.Reconcile(ctx, request)
+
+				Expect(err).NotTo(HaveOccurred())
+				Expect(result).To(Equal(ctrl.Result{}), "a terminal MAC error must not retry")
+				Expect(bareMetalInstance.Spec.ExternalHostID).To(Equal("host-xyz-456"))
+				Expect(<-recorder.Events).To(ContainSubstring("Warning SelectedPortMACUnavailable"))
+
+				persisted := &v1alpha1.BareMetalInstance{}
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(bareMetalInstance), persisted)).To(Succeed())
+				Expect(persisted.Spec.ExternalHostID).To(Equal("host-xyz-456"))
+				Expect(persisted.Status.Phase).To(Equal(v1alpha1.BareMetalInstancePhaseFailed))
+				cond := persisted.GetStatusCondition(v1alpha1.HostConditionAllocated)
+				Expect(cond).NotTo(BeNil())
+				Expect(cond.Reason).To(Equal("SelectedPortMACUnavailable"))
+
+				result, err = reconciler.Reconcile(ctx, request)
+
+				Expect(err).NotTo(HaveOccurred())
+				Expect(result).To(Equal(ctrl.Result{}), "the terminal failure must not schedule a retry")
+				Expect(assignCalls).To(Equal(1), "do not retry host assignment")
+				Expect(unassignCalls).To(BeZero())
+				Expect(mockInvClient.getHostLogicalPortMACsCalled).To(Equal(1))
+				Expect(bareMetalInstance.Spec.ExternalHostID).To(Equal("host-xyz-456"))
+				Expect(managementCalls).To(BeZero(), "no power management calls after terminal MAC failure")
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(bareMetalInstance), persisted)).To(Succeed())
+				Expect(persisted.Spec.ExternalHostID).To(Equal("host-xyz-456"))
+				Expect(persisted.Status.Phase).To(Equal(v1alpha1.BareMetalInstancePhaseFailed))
 			})
 
 			It("should requeue without setting HostClass when the host is not ready", func() {
@@ -1580,6 +2269,36 @@ var _ = Describe("BareMetalInstance Controller", func() {
 					})
 				})
 
+				It("should skip deprovision when no host is assigned", func() {
+					bareMetalInstance.Spec.TemplateID = "os-provision"
+					bareMetalInstance.Spec.ExternalHostID = ""
+					controllerutil.AddFinalizer(bareMetalInstance, BareMetalInstanceInventoryFinalizer)
+					deprovisionCalled := false
+					unassignCalled := false
+					mockProvProvider.triggerDeprovisionFunc = func(
+						_ context.Context, _ client.Object, _ []opv1alpha1.JobStatus,
+					) (*provisioning.DeprovisionResult, error) {
+						deprovisionCalled = true
+						return nil, nil
+					}
+					mockInvClient.unassignHostFunc = func(context.Context, string, string, []string) error {
+						unassignCalled = true
+						return nil
+					}
+					mockK8sClient.updateFunc = func(context.Context, client.Object, ...client.UpdateOption) error {
+						return nil
+					}
+
+					result, err := reconciler.handleDeletion(ctx, bareMetalInstance)
+
+					Expect(err).NotTo(HaveOccurred())
+					Expect(result).To(Equal(ctrl.Result{}))
+					Expect(deprovisionCalled).To(BeFalse())
+					Expect(unassignCalled).To(BeFalse())
+					Expect(controllerutil.ContainsFinalizer(bareMetalInstance, BareMetalInstanceManagementFinalizer)).
+						To(BeFalse())
+				})
+
 				It("should trigger deprovision and requeue", func() {
 					bareMetalInstance.Spec.TemplateID = "os-provision"
 
@@ -1718,13 +2437,13 @@ var _ = Describe("BareMetalInstance Controller", func() {
 			})
 		})
 
-		Context("when restart trigger differs from status and RunStrategy is Halted", func() {
-			BeforeEach(func() {
-				bareMetalInstance.Spec.RunStrategy = v1alpha1.RunStrategyHalted
-				// Restart trigger differs: spec=1, status=0
-			})
-
-			It("should sync status without triggering restart", func() {
+		// A halted instance cannot be restarted: either the spec says so, or the
+		// host is still off while the spec already says Always (start-from-halted).
+		// Acknowledge the trigger and leave power reconciliation to start the host.
+		DescribeTable("when restart trigger differs from status and the instance is halted",
+			func(specRunStrategy, statusRunStrategy v1alpha1.BareMetalInstanceRunStrategy) {
+				bareMetalInstance.Spec.RunStrategy = specRunStrategy
+				bareMetalInstance.Status.RunStrategy = statusRunStrategy
 				triggerRestartCalled := false
 				mockMgmtClient.triggerRestartFunc = func(ctx context.Context, hostID string) error {
 					triggerRestartCalled = true
@@ -1744,8 +2463,10 @@ var _ = Describe("BareMetalInstance Controller", func() {
 				Expect(condition).NotTo(BeNil())
 				Expect(condition.Status).To(Equal(metav1.ConditionTrue))
 				Expect(condition.Reason).To(Equal("Completed"))
-			})
-		})
+			},
+			Entry("spec run strategy is halted", v1alpha1.RunStrategyHalted, v1alpha1.BareMetalInstanceRunStrategy("")),
+			Entry("started from halted (spec Always, status Halted)", v1alpha1.RunStrategyAlways, v1alpha1.RunStrategyHalted),
+		)
 
 		Context("when restart trigger differs from status", func() {
 			Context("and no restart is in progress", func() {
@@ -1924,7 +2645,7 @@ var _ = Describe("BareMetalInstance Controller", func() {
 				k8sClient.Scheme(),
 				invClient,
 				&mockManagementClient{},
-				nil, nil, nil, nil,
+				nil, false,
 				0, 0, 0, 0, 0,
 			)
 			bmi = &v1alpha1.BareMetalInstance{
@@ -2061,7 +2782,6 @@ var _ = Describe("BareMetalInstance network handoff reboot (OSAC-1448)", func() 
 		bareMetalInstance *v1alpha1.BareMetalInstance
 
 		triggerRestartCallCount int
-		restartCompleted        bool
 	)
 
 	BeforeEach(func() {
@@ -2069,14 +2789,10 @@ var _ = Describe("BareMetalInstance network handoff reboot (OSAC-1448)", func() 
 		mockMgmtClient = &mockManagementClient{}
 
 		triggerRestartCallCount = 0
-		restartCompleted = false
 
 		mockMgmtClient.triggerRestartFunc = func(ctx context.Context, hostID string) error {
 			triggerRestartCallCount++
 			return nil
-		}
-		mockMgmtClient.isRestartCompleteFunc = func(ctx context.Context, hostID string) (bool, error) {
-			return restartCompleted, nil
 		}
 
 		reconciler = NewBareMetalInstanceReconciler(
@@ -2085,9 +2801,7 @@ var _ = Describe("BareMetalInstance network handoff reboot (OSAC-1448)", func() 
 			nil,
 			mockMgmtClient,
 			nil,
-			nil,
-			nil,
-			nil,
+			false,
 			0,
 			0,
 			5*time.Second,
@@ -2119,143 +2833,375 @@ var _ = Describe("BareMetalInstance network handoff reboot (OSAC-1448)", func() 
 		}
 	})
 
-	Describe("reconcileNetworkHandoffReboot", func() {
-		It("skips reboot when NetworkingProvider is nil", func() {
-			Expect(reconciler.NetworkingProvider).To(BeNil(), "precondition: provider must be nil")
+	It("recovers network handoff and DHCP discovery after a transient attachment read error", func() {
+		const bmiID = "stale-failed-phase-recovery"
+		bareMetalInstance.Name = "stale-failed-phase-recovery-bmi"
+		bareMetalInstance.Labels = map[string]string{bareMetalInstanceIDLabel: bmiID}
+		bareMetalInstance.Spec.TemplateID = "noop"
+		bareMetalInstance.Spec.NetworkAttachments[0].SubnetRef = "subnet-1"
+		controllerutil.AddFinalizer(bareMetalInstance, BareMetalInstanceManagementFinalizer)
+		controllerutil.AddFinalizer(bareMetalInstance, BareMetalInstanceNetworkingFinalizer)
+		reconciler.NetworkingEnabled = true
+		reconciler.InventoryClient = &mockInventoryClient{}
 
-			result, err := reconciler.reconcileNetworkHandoffReboot(ctx, bareMetalInstance)
+		attachmentKey := client.ObjectKey{
+			Namespace: bareMetalInstance.Namespace,
+			Name:      opv1alpha1.NetworkAttachmentName(opv1alpha1.NetworkAttachmentTargetBareMetalInstance, bmiID, "eth0"),
+		}
+		attachment := newTestNetworkAttachment(bareMetalInstance.Namespace, bmiID, "eth0")
+		Expect(k8sClient.Create(ctx, attachment)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(k8sClient.Delete(ctx, attachment)).To(Succeed())
+		})
+		attachment.Status.DHCPLease = &opv1alpha1.NetworkAttachmentDHCPLease{
+			IPAddress:  "192.0.2.42",
+			MACAddress: "aa:bb:cc:dd:ee:ff",
+		}
+		setTestNetworkAttachmentReady(ctx, attachment)
+
+		transientErr := errors.New("temporary API read failure")
+		reconciler.APIReader = &oneShotGetErrorReader{
+			Reader: k8sClient,
+			key:    attachmentKey,
+			err:    transientErr,
+		}
+		result, err := reconciler.reconcileNetworkProvisionAndDiscovery(ctx, bareMetalInstance)
+		Expect(errors.Is(err, transientErr)).To(BeTrue())
+		Expect(result).To(Equal(ctrl.Result{}))
+		Expect(bareMetalInstance.Status.Phase).To(Equal(v1alpha1.BareMetalInstancePhaseProgressing),
+			"a retryable NetworkAttachment read error must remain in progress")
+
+		// Reproduce a Failed phase already persisted by the prior behavior.
+		bareMetalInstance.Status.Phase = v1alpha1.BareMetalInstancePhaseFailed
+		powerState := management.PowerOff
+		mockMgmtClient.setPowerStateFunc = func(_ context.Context, _ string, target management.PowerState) error {
+			powerState = target
+			return nil
+		}
+		mockMgmtClient.getPowerStateFunc = func(_ context.Context, _ string) (*management.PowerStatus, error) {
+			return &management.PowerStatus{State: powerState}, nil
+		}
+
+		// Handoff is False/PoweringOff → False/PoweringOn → True (no Unknown bridge).
+		requeues := 0
+		for step := 0; step < 4; step++ {
+			result, err = reconciler.reconcileManagement(ctx, bareMetalInstance)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(result).To(Equal(ctrl.Result{}))
-			Expect(triggerRestartCallCount).To(Equal(0), "must not trigger reboot when networking is disabled")
+			if result.IsZero() {
+				break
+			}
+			requeues++
+			Expect(bareMetalInstance.Status.Phase).To(Equal(v1alpha1.BareMetalInstancePhaseProgressing))
+		}
 
-			cond := bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete)
-			Expect(cond).NotTo(BeNil())
-			Expect(cond.Status).To(Equal(metav1.ConditionTrue))
-			Expect(cond.Reason).To(Equal("Skipped"))
+		Expect(requeues).To(BeNumerically(">=", 1))
+		Expect(result).To(Equal(ctrl.Result{}))
+		Expect(bareMetalInstance.Status.Phase).To(Equal(v1alpha1.BareMetalInstancePhaseReady))
+		Expect(bareMetalInstance.IsStatusConditionTrue(v1alpha1.HostConditionNetworkHandoffComplete)).To(BeTrue())
+		Expect(bareMetalInstance.IsStatusConditionTrue(v1alpha1.HostConditionIPDiscoveryComplete)).To(BeTrue())
+		Expect(bareMetalInstance.Status.NetworkAttachmentStatuses).To(HaveLen(1))
+		Expect(bareMetalInstance.Status.NetworkAttachmentStatuses[0].SubnetRef).To(Equal("subnet-1"))
+		Expect(bareMetalInstance.Status.NetworkAttachmentStatuses[0].MACAddress).To(Equal("aa:bb:cc:dd:ee:ff"))
+		Expect(bareMetalInstance.Status.NetworkAttachmentStatuses[0].IPAddress).To(Equal("192.0.2.42"))
+	})
+
+	Describe("reconcileNetworkHandoffPowerCycle", func() {
+		BeforeEach(func() {
+			bareMetalInstance.SetStatusCondition(
+				v1alpha1.HostConditionNetworkAttachmentsReady,
+				metav1.ConditionTrue,
+				"Succeeded",
+				"NetworkAttachment ready",
+			)
 		})
 
-		It("triggers exactly one handoff reboot and is idempotent across reconciles", func() {
-			reconciler.NetworkingProvider = &mockProvisioningProvider{}
-			// Mock power state as ON (so reboot can be triggered)
-			mockMgmtClient.getPowerStateFunc = func(ctx context.Context, hostID string) (*management.PowerStatus, error) {
-				return &management.PowerStatus{
-					State:           management.PowerOn,
-					IsTransitioning: false,
-				}, nil
+		It("starts PoweringOff and issues SetPower(Off) in the same pass", func() {
+			reconciler.NetworkingEnabled = true
+			var setCalls []management.PowerState
+			mockMgmtClient.setPowerStateFunc = func(_ context.Context, _ string, target management.PowerState) error {
+				setCalls = append(setCalls, target)
+				return nil
+			}
+			mockMgmtClient.getPowerStateFunc = func(_ context.Context, _ string) (*management.PowerStatus, error) {
+				return &management.PowerStatus{State: management.PowerOn}, nil
 			}
 
-			// First call: should trigger the reboot
-			result, err := reconciler.reconcileNetworkHandoffReboot(ctx, bareMetalInstance)
+			result, err := reconciler.reconcileNetworkHandoffPowerCycle(ctx, bareMetalInstance)
+
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result.RequeueAfter).To(Equal(5 * time.Second))
-			Expect(triggerRestartCallCount).To(Equal(1))
-
+			Expect(setCalls).To(Equal([]management.PowerState{management.PowerOff}))
 			cond := bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete)
-			Expect(cond).NotTo(BeNil())
 			Expect(cond.Status).To(Equal(metav1.ConditionFalse))
-			Expect(cond.Reason).To(Equal(v1alpha1.HostConditionReasonProgressing))
-
-			// Second call while reboot is in progress: should not trigger again
-			result, err = reconciler.reconcileNetworkHandoffReboot(ctx, bareMetalInstance)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(result.RequeueAfter).To(Equal(5 * time.Second))
-			Expect(triggerRestartCallCount).To(Equal(1), "should not trigger a second reboot")
-
-			// Simulate reboot completion
-			restartCompleted = true
-
-			// Third call after completion: should mark condition True
-			result, err = reconciler.reconcileNetworkHandoffReboot(ctx, bareMetalInstance)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(result).To(Equal(ctrl.Result{}))
-			Expect(triggerRestartCallCount).To(Equal(1), "still only one reboot")
-
-			cond = bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete)
-			Expect(cond).NotTo(BeNil())
-			Expect(cond.Status).To(Equal(metav1.ConditionTrue))
-			Expect(cond.Reason).To(Equal("Succeeded"))
-
-			// Fourth call: should be a no-op (idempotent)
-			result, err = reconciler.reconcileNetworkHandoffReboot(ctx, bareMetalInstance)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(result).To(Equal(ctrl.Result{}))
-			Expect(triggerRestartCallCount).To(Equal(1), "still only one reboot, fully idempotent")
+			Expect(cond.Reason).To(Equal(v1alpha1.HostConditionReasonPoweringOff))
 		})
 
-		It("handles ErrTransitioning from TriggerRestart gracefully", func() {
-			reconciler.NetworkingProvider = &mockProvisioningProvider{}
-			// Mock power state as ON (so reboot can be attempted)
-			mockMgmtClient.getPowerStateFunc = func(ctx context.Context, hostID string) (*management.PowerStatus, error) {
-				return &management.PowerStatus{
-					State:           management.PowerOn,
-					IsTransitioning: false,
-				}, nil
+		It("observes OFF then ON before completing, without changing PowerSynced", func() {
+			reconciler.NetworkingEnabled = true
+			var setCalls []management.PowerState
+			mockMgmtClient.setPowerStateFunc = func(_ context.Context, _ string, target management.PowerState) error {
+				setCalls = append(setCalls, target)
+				return nil
+			}
+			observed := management.PowerOff
+			mockMgmtClient.getPowerStateFunc = func(_ context.Context, _ string) (*management.PowerStatus, error) {
+				return &management.PowerStatus{State: observed}, nil
 			}
 
-			mockMgmtClient.triggerRestartFunc = func(ctx context.Context, hostID string) error {
-				triggerRestartCallCount++
+			_, err := reconciler.reconcileNetworkHandoffPowerCycle(ctx, bareMetalInstance)
+			Expect(err).NotTo(HaveOccurred())
+			cond := bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete)
+			Expect(cond.Reason).To(Equal(v1alpha1.HostConditionReasonPoweringOn))
+			Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+			Expect(cond.Message).To(Equal("Waiting for host power-on to complete"))
+			Expect(setCalls).To(Equal([]management.PowerState{management.PowerOff, management.PowerOn}),
+				"issue SetPower(Off) and SetPower(On) once Off is observed")
+
+			observed = management.PowerOn
+			_, err = reconciler.reconcileNetworkHandoffPowerCycle(ctx, bareMetalInstance)
+			Expect(err).NotTo(HaveOccurred())
+			cond = bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete)
+			Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+			Expect(setCalls).To(Equal([]management.PowerState{
+				management.PowerOff, management.PowerOn, management.PowerOn,
+			}))
+			Expect(bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionPowerSynced)).To(BeNil())
+			Expect(triggerRestartCallCount).To(BeZero())
+		})
+
+		It("interrupts in-flight handoff and completes offboard when the host is already off", func() {
+			reconciler.NetworkingEnabled = true
+			var setCalls []management.PowerState
+			mockMgmtClient.setPowerStateFunc = func(_ context.Context, _ string, target management.PowerState) error {
+				setCalls = append(setCalls, target)
+				return nil
+			}
+			mockMgmtClient.getPowerStateFunc = func(_ context.Context, _ string) (*management.PowerStatus, error) {
+				return &management.PowerStatus{State: management.PowerOff}, nil
+			}
+			bareMetalInstance.SetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete,
+				metav1.ConditionFalse, v1alpha1.HostConditionReasonPoweringOn,
+				"Waiting for host power-on to complete")
+
+			result, err := reconciler.reconcileNetworkOffboardShutdown(ctx, bareMetalInstance)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result).To(Equal(ctrl.Result{}))
+			Expect(setCalls).To(BeEmpty())
+			Expect(bareMetalInstance.IsStatusConditionTrue(v1alpha1.HostConditionNetworkOffboardComplete)).To(BeTrue())
+			Expect(bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete).Reason).
+				To(Equal(v1alpha1.HostConditionReasonNetworkHandoffFailed))
+		})
+
+		It("interrupts in-flight handoff then powers off when the host is on", func() {
+			reconciler.NetworkingEnabled = true
+			var setCalls []management.PowerState
+			observed := management.PowerOn
+			mockMgmtClient.setPowerStateFunc = func(_ context.Context, _ string, target management.PowerState) error {
+				setCalls = append(setCalls, target)
+				return nil
+			}
+			mockMgmtClient.getPowerStateFunc = func(_ context.Context, _ string) (*management.PowerStatus, error) {
+				return &management.PowerStatus{State: observed}, nil
+			}
+			bareMetalInstance.SetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete,
+				metav1.ConditionFalse, v1alpha1.HostConditionReasonPoweringOn,
+				"Waiting for host power-on to complete")
+
+			result, err := reconciler.reconcileNetworkOffboardShutdown(ctx, bareMetalInstance)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(networkRetryInterval))
+			Expect(setCalls).To(Equal([]management.PowerState{management.PowerOff}))
+			Expect(bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete).Reason).
+				To(Equal(v1alpha1.HostConditionReasonNetworkHandoffFailed))
+
+			observed = management.PowerOff
+			result, err = reconciler.reconcileNetworkOffboardShutdown(ctx, bareMetalInstance)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result).To(Equal(ctrl.Result{}))
+			Expect(bareMetalInstance.IsStatusConditionTrue(v1alpha1.HostConditionNetworkOffboardComplete)).To(BeTrue())
+		})
+
+		It("keeps ErrTransitioning and observed transitions pending", func() {
+			reconciler.NetworkingEnabled = true
+			bareMetalInstance.SetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete,
+				metav1.ConditionFalse, v1alpha1.HostConditionReasonPoweringOff, "retry OFF")
+			setCalls := 0
+			mockMgmtClient.setPowerStateFunc = func(_ context.Context, _ string, _ management.PowerState) error {
+				setCalls++
 				return management.ErrTransitioning
 			}
-
-			result, err := reconciler.reconcileNetworkHandoffReboot(ctx, bareMetalInstance)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(result.RequeueAfter).To(Equal(5 * time.Second))
-			Expect(triggerRestartCallCount).To(Equal(1))
-
-			// Condition should NOT be set when TriggerRestart returns ErrTransitioning,
-			// so the next reconcile retries the trigger instead of polling IsRestartComplete.
-			cond := bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete)
-			Expect(cond).To(BeNil())
-		})
-
-		It("skips reboot for powered-off host and completes handoff", func() {
-			reconciler.NetworkingProvider = &mockProvisioningProvider{}
-			// Mock power state as OFF
-			mockMgmtClient.getPowerStateFunc = func(ctx context.Context, hostID string) (*management.PowerStatus, error) {
-				return &management.PowerStatus{
-					State:           management.PowerOff,
-					IsTransitioning: false,
-				}, nil
+			mockMgmtClient.getPowerStateFunc = func(_ context.Context, _ string) (*management.PowerStatus, error) {
+				return &management.PowerStatus{State: management.PowerOff, IsTransitioning: true}, nil
 			}
 
-			// Call handoff reboot — should skip reboot and set condition True
-			result, err := reconciler.reconcileNetworkHandoffReboot(ctx, bareMetalInstance)
+			result, err := reconciler.reconcileNetworkHandoffPowerCycle(ctx, bareMetalInstance)
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(5 * time.Second))
+			cond := bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete)
+			Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+			Expect(cond.Reason).To(Equal(v1alpha1.HostConditionReasonPoweringOff))
+
+			_, err = reconciler.reconcileNetworkHandoffPowerCycle(ctx, bareMetalInstance)
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(setCalls).To(Equal(2), "retry the persisted power target while transitioning")
+			Expect(bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete).Reason).
+				To(Equal(v1alpha1.HostConditionReasonPoweringOff))
+
+			mockMgmtClient.getPowerStateFunc = func(_ context.Context, _ string) (*management.PowerStatus, error) {
+				return &management.PowerStatus{State: management.PowerOff}, nil
+			}
+			_, err = reconciler.reconcileNetworkHandoffPowerCycle(ctx, bareMetalInstance)
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete).Reason).
+				To(Equal(v1alpha1.HostConditionReasonPoweringOn))
+		})
+
+		It("fails immediately for a non-transitioning SetPowerState error", func() {
+			reconciler.NetworkingEnabled = true
+			bareMetalInstance.SetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete,
+				metav1.ConditionFalse, v1alpha1.HostConditionReasonPoweringOff, "retry OFF")
+			mockMgmtClient.setPowerStateFunc = func(_ context.Context, _ string, _ management.PowerState) error {
+				return errors.New("BMC rejected power request")
+			}
+			recorder := events.NewFakeRecorder(1)
+			reconciler.EventRecorder = recorder
+
+			result, err := reconciler.reconcileNetworkHandoffPowerCycle(ctx, bareMetalInstance)
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.IsZero()).To(BeTrue())
+			cond := bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete)
+			Expect(cond.Reason).To(Equal(v1alpha1.HostConditionReasonNetworkHandoffFailed))
+			Expect(cond.Message).To(ContainSubstring("BMC rejected power request"))
+			Expect(bareMetalInstance.Status.Phase).To(Equal(v1alpha1.BareMetalInstancePhaseFailed))
+			Expect(<-recorder.Events).To(ContainSubstring("Warning NetworkHandoffFailed"))
+		})
+
+		It("keeps GetPowerState errors pending before the persisted deadline", func() {
+			reconciler.NetworkingEnabled = true
+			bareMetalInstance.SetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete,
+				metav1.ConditionFalse, v1alpha1.HostConditionReasonPoweringOff, "retry OFF")
+			setCalls := 0
+			mockMgmtClient.setPowerStateFunc = func(_ context.Context, _ string, _ management.PowerState) error {
+				setCalls++
+				return nil
+			}
+			mockMgmtClient.getPowerStateFunc = func(_ context.Context, _ string) (*management.PowerStatus, error) {
+				return nil, errors.New("BMC unavailable")
+			}
+
+			result, err := reconciler.reconcileNetworkHandoffPowerCycle(ctx, bareMetalInstance)
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(5 * time.Second))
+			cond := bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete)
+			Expect(cond.Reason).To(Equal(v1alpha1.HostConditionReasonPoweringOff))
+			Expect(cond.Message).To(ContainSubstring("BMC unavailable"))
+
+			_, err = reconciler.reconcileNetworkHandoffPowerCycle(ctx, bareMetalInstance)
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(setCalls).To(Equal(2), "retry the persisted power target when observation fails")
+		})
+
+		It("fails handoff when the deadline elapses while waiting for power-on", func() {
+			reconciler.NetworkingEnabled = true
+			ready := bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionNetworkAttachmentsReady)
+			ready.LastTransitionTime = metav1.NewTime(time.Now().Add(-16 * time.Minute))
+			bareMetalInstance.SetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete,
+				metav1.ConditionFalse, v1alpha1.HostConditionReasonPoweringOn, "Waiting for host power-on to complete")
+			recorder := events.NewFakeRecorder(1)
+			reconciler.EventRecorder = recorder
+			setCalls := 0
+			mockMgmtClient.setPowerStateFunc = func(_ context.Context, _ string, target management.PowerState) error {
+				setCalls++
+				Expect(target).To(Equal(management.PowerOn))
+				return nil
+			}
+			mockMgmtClient.getPowerStateFunc = func(_ context.Context, _ string) (*management.PowerStatus, error) {
+				return &management.PowerStatus{State: management.PowerOff}, nil
+			}
+
+			result, err := reconciler.reconcileNetworkHandoffPowerCycle(ctx, bareMetalInstance)
+
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result).To(Equal(ctrl.Result{}))
-			Expect(triggerRestartCallCount).To(Equal(0), "must not trigger reboot for powered-off host")
-
-			// Verify condition is set to True with SkippedPoweredOff
+			Expect(setCalls).To(Equal(1))
 			cond := bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete)
-			Expect(cond).NotTo(BeNil())
-			Expect(cond.Status).To(Equal(metav1.ConditionTrue))
-			Expect(cond.Reason).To(Equal("SkippedPoweredOff"))
-			Expect(cond.Message).To(ContainSubstring("will DHCP on the tenant network at next power-on"))
+			Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+			Expect(cond.Reason).To(Equal(v1alpha1.HostConditionReasonNetworkHandoffFailed))
+			Expect(cond.Message).To(ContainSubstring("handoff did not observe power on within 15 minutes"))
+			Expect(bareMetalInstance.Status.Phase).To(Equal(v1alpha1.BareMetalInstancePhaseFailed))
+			Expect(<-recorder.Events).To(ContainSubstring("Warning NetworkHandoffFailed"))
 		})
 
-		It("requeues when power state is transitioning", func() {
-			reconciler.NetworkingProvider = &mockProvisioningProvider{}
-			// Mock power state as transitioning
-			mockMgmtClient.getPowerStateFunc = func(ctx context.Context, hostID string) (*management.PowerStatus, error) {
-				return &management.PowerStatus{
-					State:           management.PowerOff,
-					IsTransitioning: true,
-				}, nil
+		It("fails handoff when SetPowerState(On) fails", func() {
+			reconciler.NetworkingEnabled = true
+			bareMetalInstance.SetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete,
+				metav1.ConditionFalse, v1alpha1.HostConditionReasonPoweringOn, "Waiting for host power-on to complete")
+			setCalls := 0
+			mockMgmtClient.setPowerStateFunc = func(_ context.Context, _ string, target management.PowerState) error {
+				setCalls++
+				Expect(target).To(Equal(management.PowerOn))
+				return errors.New("BMC rejected power request")
+			}
+			mockMgmtClient.getPowerStateFunc = func(_ context.Context, _ string) (*management.PowerStatus, error) {
+				return &management.PowerStatus{State: management.PowerOff}, nil
 			}
 
-			// Call handoff reboot — should requeue without triggering
-			result, err := reconciler.reconcileNetworkHandoffReboot(ctx, bareMetalInstance)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(result.RequeueAfter).To(Equal(5 * time.Second))
-			Expect(triggerRestartCallCount).To(Equal(0), "must not trigger while power is transitioning")
+			result, err := reconciler.reconcileNetworkHandoffPowerCycle(ctx, bareMetalInstance)
 
-			// Verify condition is NOT set (nil)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result).To(Equal(ctrl.Result{}))
+			Expect(setCalls).To(Equal(1))
 			cond := bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete)
-			Expect(cond).To(BeNil(), "condition should not be set while waiting for power transition")
+			Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+			Expect(cond.Reason).To(Equal(v1alpha1.HostConditionReasonNetworkHandoffFailed))
+			Expect(cond.Message).To(ContainSubstring("BMC rejected power request"))
+			Expect(bareMetalInstance.Status.Phase).To(Equal(v1alpha1.BareMetalInstancePhaseFailed))
+		})
+
+		It("fails handoff when the management client is missing", func() {
+			reconciler.NetworkingEnabled = true
+			reconciler.ManagementClient = nil
+			bareMetalInstance.SetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete,
+				metav1.ConditionFalse, v1alpha1.HostConditionReasonPoweringOn, "Waiting for host power-on to complete")
+
+			result, err := reconciler.reconcileNetworkHandoffPowerCycle(ctx, bareMetalInstance)
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result).To(Equal(ctrl.Result{}))
+			cond := bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete)
+			Expect(cond.Reason).To(Equal(v1alpha1.HostConditionReasonNetworkHandoffFailed))
+			Expect(cond.Message).To(Equal("management client is not configured"))
+			Expect(bareMetalInstance.Status.Phase).To(Equal(v1alpha1.BareMetalInstancePhaseFailed))
+		})
+
+		It("accepts a confirmed ON observation even after the handoff deadline", func() {
+			reconciler.NetworkingEnabled = true
+			ready := bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionNetworkAttachmentsReady)
+			ready.LastTransitionTime = metav1.NewTime(time.Now().Add(-16 * time.Minute))
+			bareMetalInstance.SetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete,
+				metav1.ConditionFalse, v1alpha1.HostConditionReasonPoweringOn, "retry ON")
+			mockMgmtClient.getPowerStateFunc = func(_ context.Context, _ string) (*management.PowerStatus, error) {
+				return &management.PowerStatus{State: management.PowerOn}, nil
+			}
+
+			result, err := reconciler.reconcileNetworkHandoffPowerCycle(ctx, bareMetalInstance)
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.IsZero()).To(BeTrue())
+			cond := bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete)
+			Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+			Expect(cond.Reason).To(Equal("Succeeded"))
 		})
 	})
 
 	Describe("reconcileIPDiscovery gating", func() {
-		It("does not run before the handoff reboot completes", func() {
+		It("does not run before the handoff power cycle completes", func() {
 			// Handoff is NOT complete
 			Expect(bareMetalInstance.IsStatusConditionTrue(v1alpha1.HostConditionNetworkHandoffComplete)).To(BeFalse())
 
@@ -2265,8 +3211,148 @@ var _ = Describe("BareMetalInstance network handoff reboot (OSAC-1448)", func() 
 			Expect(result.RequeueAfter).To(Equal(5 * time.Second))
 		})
 
-		It("runs after handoff reboot completes", func() {
-			// Mark handoff as complete
+		It("marks provisioning disabled from the provision path when networking is off", func() {
+			bareMetalInstance.Spec.TemplateID = "noop"
+			bareMetalInstance.SetStatusCondition(
+				v1alpha1.HostConditionProvisionTemplateComplete,
+				metav1.ConditionTrue, "Succeeded", "Provisioning complete",
+			)
+
+			result, err := reconciler.reconcileNetworkProvisionAndDiscovery(ctx, bareMetalInstance)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result).To(Equal(ctrl.Result{}))
+
+			for _, conditionType := range []v1alpha1.BareMetalInstanceConditionType{
+				v1alpha1.HostConditionNetworkAttachmentsReady,
+				v1alpha1.HostConditionNetworkHandoffComplete,
+				v1alpha1.HostConditionIPDiscoveryComplete,
+			} {
+				cond := bareMetalInstance.GetStatusCondition(conditionType)
+				Expect(cond).NotTo(BeNil(), string(conditionType))
+				Expect(cond.Status).To(Equal(metav1.ConditionTrue), string(conditionType))
+				Expect(cond.Reason).To(Equal(v1alpha1.HostConditionReasonProvisioningDisabled), string(conditionType))
+			}
+		})
+	})
+
+	Describe("reconcileManagement power recovery after networking", func() {
+		It("retries GetPowerState after a stale Failed phase when networking is complete", func() {
+			bareMetalInstance.Spec.TemplateID = "noop"
+			bareMetalInstance.Labels = map[string]string{bareMetalInstanceIDLabel: "power-recover-bmi"}
+			controllerutil.AddFinalizer(bareMetalInstance, BareMetalInstanceManagementFinalizer)
+			controllerutil.AddFinalizer(bareMetalInstance, BareMetalInstanceNetworkingFinalizer)
+			Expect(k8sClient.Create(ctx, bareMetalInstance)).To(Succeed())
+			defer func() {
+				bareMetalInstance.Finalizers = nil
+				_ = k8sClient.Update(ctx, bareMetalInstance)
+				_ = k8sClient.Delete(ctx, bareMetalInstance)
+			}()
+
+			reconciler.NetworkingEnabled = true
+			reconciler.InventoryClient = &mockInventoryClient{
+				getHostNICsFunc: func(_ context.Context, _ string) ([]inventory.HostNIC, error) {
+					return nil, nil
+				},
+			}
+			attachment := newTestNetworkAttachment(bareMetalInstance.Namespace, "power-recover-bmi", "eth0")
+			Expect(k8sClient.Create(ctx, attachment)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, attachment) }()
+			attachment.Status.DHCPLease = &opv1alpha1.NetworkAttachmentDHCPLease{
+				IPAddress: "192.0.2.10", MACAddress: "aa:bb:cc:dd:ee:ff",
+			}
+			setTestNetworkAttachmentReady(ctx, attachment)
+
+			bareMetalInstance.SetStatusCondition(v1alpha1.HostConditionNetworkAttachmentsReady,
+				metav1.ConditionTrue, "Succeeded", "Network attachment is ready")
+			bareMetalInstance.SetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete,
+				metav1.ConditionTrue, "Succeeded", "Handoff complete")
+			bareMetalInstance.SetStatusCondition(v1alpha1.HostConditionIPDiscoveryComplete,
+				metav1.ConditionTrue, "Succeeded", "Lease discovery complete")
+			bareMetalInstance.Status.Phase = v1alpha1.BareMetalInstancePhaseFailed
+			bareMetalInstance.SetStatusCondition(v1alpha1.HostConditionPowerSynced,
+				metav1.ConditionFalse, v1alpha1.HostConditionReasonIronicAPIFailure, "failed to sync power status")
+
+			getCalls := 0
+			mockMgmtClient.getPowerStateFunc = func(_ context.Context, _ string) (*management.PowerStatus, error) {
+				getCalls++
+				return &management.PowerStatus{State: management.PowerOn}, nil
+			}
+
+			result, err := reconciler.reconcileManagement(ctx, bareMetalInstance)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result).To(Equal(ctrl.Result{}))
+			Expect(getCalls).To(BeNumerically(">=", 1), "a stale Failed phase must not skip power status reads")
+			Expect(bareMetalInstance.Status.Phase).To(Equal(v1alpha1.BareMetalInstancePhaseReady))
+		})
+
+		It("keeps Failed when provisioning failed for good", func() {
+			bmi := &v1alpha1.BareMetalInstance{}
+			bmi.Status.Phase = v1alpha1.BareMetalInstancePhaseFailed
+			bmi.SetStatusCondition(v1alpha1.HostConditionProvisionTemplateComplete,
+				metav1.ConditionFalse, v1alpha1.HostConditionReasonTemplateFailed, "image pull failed")
+
+			Expect(isTerminalNetworkProvisionFailure(bmi)).To(BeTrue())
+			Expect(isTerminalNetworkProvisionFailure(&v1alpha1.BareMetalInstance{})).To(BeFalse())
+		})
+	})
+
+	Describe("reconcileNetworkProvisionAndDiscovery handoff failure", func() {
+		It("keeps phase Failed when reconciling again after NetworkHandoffFailed is saved", func() {
+			bareMetalInstance.Spec.TemplateID = "noop"
+			bareMetalInstance.Labels = map[string]string{bareMetalInstanceIDLabel: "handoff-fail-bmi"}
+			controllerutil.AddFinalizer(bareMetalInstance, BareMetalInstanceNetworkingFinalizer)
+			Expect(k8sClient.Create(ctx, bareMetalInstance)).To(Succeed())
+			defer func() {
+				bareMetalInstance.Finalizers = nil
+				_ = k8sClient.Update(ctx, bareMetalInstance)
+				_ = k8sClient.Delete(ctx, bareMetalInstance)
+			}()
+
+			reconciler.NetworkingEnabled = true
+			attachment := newTestNetworkAttachment(bareMetalInstance.Namespace, "handoff-fail-bmi", "eth0")
+			Expect(k8sClient.Create(ctx, attachment)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, attachment) }()
+			setTestNetworkAttachmentReady(ctx, attachment)
+
+			bareMetalInstance.Status.Phase = v1alpha1.BareMetalInstancePhaseFailed
+			bareMetalInstance.SetStatusCondition(
+				v1alpha1.HostConditionNetworkHandoffComplete,
+				metav1.ConditionFalse,
+				v1alpha1.HostConditionReasonNetworkHandoffFailed,
+				"SetPowerState(off) failed: BMC rejected power request",
+			)
+
+			result, err := reconciler.reconcileNetworkProvisionAndDiscovery(ctx, bareMetalInstance)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result).To(Equal(ctrl.Result{}))
+			Expect(bareMetalInstance.Status.Phase).To(Equal(v1alpha1.BareMetalInstancePhaseFailed),
+				"a stored NetworkHandoffFailed must not revert to Progressing on the next reconcile")
+			Expect(bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete).Reason).
+				To(Equal(v1alpha1.HostConditionReasonNetworkHandoffFailed))
+		})
+	})
+
+	Describe("reconcileNetworkProvisionAndDiscovery IP discovery gate", func() {
+		It("sets phase Failed when the query_dhcp_lease job of the NetworkAttachment failed", func() {
+			bareMetalInstance.Spec.TemplateID = "noop"
+			bareMetalInstance.Labels = map[string]string{bareMetalInstanceIDLabel: "ip-fail-bmi"}
+			controllerutil.AddFinalizer(bareMetalInstance, BareMetalInstanceNetworkingFinalizer)
+			Expect(k8sClient.Create(ctx, bareMetalInstance)).To(Succeed())
+			defer func() {
+				bareMetalInstance.Finalizers = nil
+				_ = k8sClient.Update(ctx, bareMetalInstance)
+				_ = k8sClient.Delete(ctx, bareMetalInstance)
+			}()
+
+			reconciler.NetworkingEnabled = true
+			attachment := newTestNetworkAttachment(bareMetalInstance.Namespace, "ip-fail-bmi", "eth0")
+			Expect(k8sClient.Create(ctx, attachment)).To(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, attachment) }()
+			setTestNetworkAttachmentReady(ctx, attachment, opv1alpha1.NetworkJobStatus{
+				Task: "query_dhcp_lease", Manager: opv1alpha1.NetworkJobManagerFabric, Attempt: 1,
+				State: opv1alpha1.NetworkJobStateFailed, Message: "no lease",
+			})
+
 			bareMetalInstance.SetStatusCondition(
 				v1alpha1.HostConditionNetworkHandoffComplete,
 				metav1.ConditionTrue,
@@ -2274,62 +3360,16 @@ var _ = Describe("BareMetalInstance network handoff reboot (OSAC-1448)", func() 
 				"Handoff complete",
 			)
 
-			// IP discovery should run (will fail because no provider, but that's OK for this test)
-			_, err := reconciler.reconcileIPDiscovery(ctx, bareMetalInstance)
-			Expect(err).NotTo(HaveOccurred())
-			// It sets the condition to True/Skipped when no provider is configured
-			cond := bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionIPDiscoveryComplete)
-			Expect(cond).NotTo(BeNil())
-			Expect(cond.Status).To(Equal(metav1.ConditionTrue))
-			Expect(cond.Reason).To(Equal("Skipped"))
-		})
-	})
-
-	Describe("reconcileNetworkProvisionAndDiscovery IP discovery gate", func() {
-		It("sets phase Failed when IPDiscoveryComplete is TemplateFailed", func() {
-			bareMetalInstance.Spec.TemplateID = "noop"
-			Expect(k8sClient.Create(ctx, bareMetalInstance)).To(Succeed())
-			defer func() { _ = k8sClient.Delete(ctx, bareMetalInstance) }()
-
-			mockMgmtClient.getPowerStateFunc = func(_ context.Context, _ string) (*management.PowerStatus, error) {
-				return &management.PowerStatus{State: management.PowerOn}, nil
-			}
-
-			ipDiscovery := &mockProvisioningProvider{
-				triggerProvisionFunc: func(_ context.Context, _ client.Object) (*provisioning.ProvisionResult, error) {
-					return &provisioning.ProvisionResult{
-						JobID: "ip-fail-1", InitialState: opv1alpha1.JobStatePending,
-					}, nil
-				},
-				getProvisionStatusFunc: func(_ context.Context, _ client.Object, _ string) (provisioning.ProvisionStatus, error) {
-					return provisioning.ProvisionStatus{
-						JobID: "ip-fail-1", State: opv1alpha1.JobStateFailed, Message: "no lease",
-					}, nil
-				},
-			}
-			reconciler.IPDiscoveryProvider = ipDiscovery
-
-			// Run once: triggers job → polls → fails → OnFailed sets TemplateFailed → zero result
 			result, err := reconciler.reconcileNetworkProvisionAndDiscovery(ctx, bareMetalInstance)
 			Expect(err).NotTo(HaveOccurred())
+			Expect(result).To(Equal(ctrl.Result{}))
 
-			// Persist status and re-read so the condition and jobs survive
-			_ = k8sClient.Status().Update(ctx, bareMetalInstance)
-			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(bareMetalInstance), bareMetalInstance)).To(Succeed())
-
-			// After the first failed run, condition should be TemplateFailed and phase Failed
 			ipCond := bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionIPDiscoveryComplete)
-			if ipCond != nil && ipCond.Reason == v1alpha1.HostConditionReasonTemplateFailed {
-				Expect(bareMetalInstance.Status.Phase).To(Equal(v1alpha1.BareMetalInstancePhaseFailed),
-					"phase must be Failed when IPDiscoveryComplete is TemplateFailed, not fall through to Ready")
-				Expect(result).To(Equal(ctrl.Result{}))
-				return
-			}
-
-			// If the lifecycle returned non-zero (requeue/backoff), the condition check wasn't reached.
-			// That's fine — the phase is Progressing, not Ready, which is the safe path.
-			Expect(bareMetalInstance.Status.Phase).NotTo(Equal(v1alpha1.BareMetalInstancePhaseReady),
-				"phase must never reach Ready when IP discovery fails")
+			Expect(ipCond).NotTo(BeNil())
+			Expect(ipCond.Reason).To(Equal(v1alpha1.HostConditionReasonIPDiscoveryFailed))
+			Expect(ipCond.Message).To(Equal("no lease"))
+			Expect(bareMetalInstance.Status.Phase).To(Equal(v1alpha1.BareMetalInstancePhaseFailed),
+				"phase must be Failed when IPDiscoveryComplete has a final failure reason")
 		})
 	})
 })
@@ -2363,9 +3403,7 @@ var _ = Describe("BareMetalInstance network offboard shutdown (OSAC-1448)", func
 			nil,
 			mockMgmtClient,
 			nil,
-			nil,
-			nil,
-			nil,
+			false,
 			0,
 			0,
 			5*time.Second,
@@ -2378,6 +3416,7 @@ var _ = Describe("BareMetalInstance network offboard shutdown (OSAC-1448)", func
 				Name:      "offboard-test-bmi",
 				Namespace: "default",
 				UID:       "test-uid-offboard",
+				Labels:    map[string]string{bareMetalInstanceIDLabel: "offboard-test-bmi-id"},
 			},
 			Spec: v1alpha1.BareMetalInstanceSpec{
 				ExternalHostID: "test-host-offboard",
@@ -2393,14 +3432,14 @@ var _ = Describe("BareMetalInstance network offboard shutdown (OSAC-1448)", func
 		}
 	})
 
-	It("powers off a running host and sets condition to Progressing", func() {
+	It("powers off a running host and sets Progressing", func() {
 		mockMgmtClient.getPowerStateFunc = func(_ context.Context, _ string) (*management.PowerStatus, error) {
 			return &management.PowerStatus{State: management.PowerOn, IsTransitioning: false}, nil
 		}
 
 		result, err := reconciler.reconcileNetworkOffboardShutdown(ctx, bareMetalInstance)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(result.RequeueAfter).To(Equal(5 * time.Second))
+		Expect(result.RequeueAfter).To(Equal(networkRetryInterval))
 		Expect(setPowerCallCount).To(Equal(1))
 		Expect(setPowerTarget).To(Equal(management.PowerOff))
 
@@ -2433,11 +3472,102 @@ var _ = Describe("BareMetalInstance network offboard shutdown (OSAC-1448)", func
 
 		result, err := reconciler.reconcileNetworkOffboardShutdown(ctx, bareMetalInstance)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(result.RequeueAfter).To(Equal(5 * time.Second))
+		Expect(result.RequeueAfter).To(Equal(networkRetryInterval))
 		Expect(setPowerCallCount).To(Equal(0))
 
 		cond := bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionNetworkOffboardComplete)
-		Expect(cond).To(BeNil())
+		Expect(cond).NotTo(BeNil())
+		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(cond.Reason).To(Equal(v1alpha1.HostConditionReasonProgressing))
+	})
+
+	It("keeps power-state read errors pending", func() {
+		mockMgmtClient.getPowerStateFunc = func(_ context.Context, _ string) (*management.PowerStatus, error) {
+			return nil, errors.New("management backend unavailable")
+		}
+
+		result, err := reconciler.reconcileNetworkOffboardShutdown(ctx, bareMetalInstance)
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).To(Equal(networkRetryInterval))
+		Expect(setPowerCallCount).To(BeZero())
+		cond := bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionNetworkOffboardComplete)
+		Expect(cond.Reason).To(Equal(v1alpha1.HostConditionReasonProgressing))
+		Expect(cond.Message).NotTo(ContainSubstring("management backend unavailable"))
+	})
+
+	It("keeps an unrecognized power state pending", func() {
+		mockMgmtClient.getPowerStateFunc = func(_ context.Context, _ string) (*management.PowerStatus, error) {
+			return &management.PowerStatus{State: management.PowerState("Unknown")}, nil
+		}
+
+		result, err := reconciler.reconcileNetworkOffboardShutdown(ctx, bareMetalInstance)
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).To(Equal(networkRetryInterval))
+		Expect(setPowerCallCount).To(BeZero())
+		Expect(bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionNetworkOffboardComplete).Reason).
+			To(Equal(v1alpha1.HostConditionReasonProgressing))
+	})
+
+	It("keeps a transitioning power-off request pending", func() {
+		mockMgmtClient.getPowerStateFunc = func(_ context.Context, _ string) (*management.PowerStatus, error) {
+			return &management.PowerStatus{State: management.PowerOn}, nil
+		}
+		mockMgmtClient.setPowerStateFunc = func(_ context.Context, _ string, _ management.PowerState) error {
+			return management.ErrTransitioning
+		}
+
+		result, err := reconciler.reconcileNetworkOffboardShutdown(ctx, bareMetalInstance)
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).To(Equal(networkRetryInterval))
+		cond := bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionNetworkOffboardComplete)
+		Expect(cond.Reason).To(Equal(v1alpha1.HostConditionReasonProgressing))
+	})
+
+	It("marks non-transition power-off errors and retries after 30 seconds", func() {
+		mockMgmtClient.getPowerStateFunc = func(_ context.Context, _ string) (*management.PowerStatus, error) {
+			return &management.PowerStatus{State: management.PowerOn}, nil
+		}
+		mockMgmtClient.setPowerStateFunc = func(_ context.Context, _ string, _ management.PowerState) error {
+			return errors.New("backend private diagnostic")
+		}
+
+		result, err := reconciler.reconcileNetworkOffboardShutdown(ctx, bareMetalInstance)
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).To(Equal(networkRetryInterval))
+		cond := bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionNetworkOffboardComplete)
+		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(cond.Reason).To(Equal(v1alpha1.HostConditionReasonPowerOffFailed))
+		Expect(cond.Message).NotTo(ContainSubstring("backend private diagnostic"))
+
+		mockMgmtClient.getPowerStateFunc = func(_ context.Context, _ string) (*management.PowerStatus, error) {
+			return &management.PowerStatus{State: management.PowerOff}, nil
+		}
+		result, err = reconciler.reconcileNetworkOffboardShutdown(ctx, bareMetalInstance)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result).To(Equal(ctrl.Result{}))
+		Expect(bareMetalInstance.IsStatusConditionTrue(v1alpha1.HostConditionNetworkOffboardComplete)).To(BeTrue())
+	})
+
+	It("interrupts a pending handoff power-on and finishes offboard when the host is off", func() {
+		bareMetalInstance.SetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete,
+			metav1.ConditionFalse, v1alpha1.HostConditionReasonPoweringOn,
+			"human text can vary")
+		mockMgmtClient.getPowerStateFunc = func(_ context.Context, _ string) (*management.PowerStatus, error) {
+			return &management.PowerStatus{State: management.PowerOff}, nil
+		}
+
+		result, err := reconciler.reconcileNetworkOffboardShutdown(ctx, bareMetalInstance)
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result).To(Equal(ctrl.Result{}))
+		Expect(setPowerCallCount).To(BeZero())
+		Expect(bareMetalInstance.IsStatusConditionTrue(v1alpha1.HostConditionNetworkOffboardComplete)).To(BeTrue())
+		Expect(bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete).Reason).
+			To(Equal(v1alpha1.HostConditionReasonNetworkHandoffFailed))
 	})
 
 	It("is a no-op when already complete", func() {
@@ -2453,55 +3583,111 @@ var _ = Describe("BareMetalInstance network offboard shutdown (OSAC-1448)", func
 	})
 
 	It("runs before networking deletion in handleDeletion", func() {
-		reconciler.NetworkingProvider = &mockProvisioningProvider{}
+		reconciler.NetworkingEnabled = true
 		controllerutil.AddFinalizer(bareMetalInstance, BareMetalInstanceManagementFinalizer)
 		controllerutil.AddFinalizer(bareMetalInstance, BareMetalInstanceNetworkingFinalizer)
 		controllerutil.AddFinalizer(bareMetalInstance, BareMetalInstanceInventoryFinalizer)
 		Expect(k8sClient.Create(ctx, bareMetalInstance)).To(Succeed())
-		defer func() { _ = k8sClient.Delete(ctx, bareMetalInstance) }()
+		attachment := newTestNetworkAttachment("default", "offboard-test-bmi-id", "eth0",
+			BareMetalInstanceNetworkingFinalizer, "osac.openshift.io/networkattachment")
+		Expect(k8sClient.Create(ctx, attachment)).To(Succeed())
+		attachmentKey := client.ObjectKeyFromObject(attachment)
+		defer func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, bareMetalInstance))).To(Succeed())
+		}()
+		defer func() {
+			stored := &opv1alpha1.NetworkAttachment{}
+			if k8sClient.Get(ctx, attachmentKey, stored) == nil {
+				stored.Finalizers = nil
+				Expect(client.IgnoreNotFound(k8sClient.Update(ctx, stored))).To(Succeed())
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, stored))).To(Succeed())
+			}
+		}()
+		var reads []client.ObjectKey
+		reconciler.APIReader = networkAttachmentReadRecorder{Reader: k8sClient, keys: &reads}
 
 		now := metav1.Now()
 		bareMetalInstance.DeletionTimestamp = &now
 
+		powerState := management.PowerOn
 		mockMgmtClient.getPowerStateFunc = func(_ context.Context, _ string) (*management.PowerStatus, error) {
-			return &management.PowerStatus{State: management.PowerOn, IsTransitioning: false}, nil
+			return &management.PowerStatus{State: powerState, IsTransitioning: false}, nil
 		}
 
 		result, err := reconciler.handleDeletion(ctx, bareMetalInstance)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result.RequeueAfter).To(BeNumerically(">", 0))
 		Expect(bareMetalInstance.Status.Phase).To(Equal(v1alpha1.BareMetalInstancePhaseDeleting))
+		Expect(reads).To(Equal([]client.ObjectKey{attachmentKey}), "one attachment observation per pass")
 
 		cond := bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionNetworkOffboardComplete)
 		Expect(cond).NotTo(BeNil())
 		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(setPowerCallCount).To(Equal(1))
+		Expect(setPowerTarget).To(Equal(management.PowerOff))
 
 		Expect(controllerutil.ContainsFinalizer(bareMetalInstance, BareMetalInstanceNetworkingFinalizer)).
 			To(BeTrue(), "networking finalizer should still be present — shutdown runs before networking deletion")
+		stored := &opv1alpha1.NetworkAttachment{}
+		Expect(k8sClient.Get(ctx, attachmentKey, stored)).To(Succeed())
+		Expect(stored.DeletionTimestamp).To(BeNil(), "the attachment is not deleted while the host is on")
+
+		// After observing the host off, this pass deletes its observed attachment.
+		powerState = management.PowerOff
+		reads = nil
+		result, err = reconciler.handleDeletion(ctx, bareMetalInstance)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+		Expect(reads).To(Equal([]client.ObjectKey{attachmentKey}), "one attachment observation per pass")
+		Expect(bareMetalInstance.IsStatusConditionTrue(v1alpha1.HostConditionNetworkOffboardComplete)).To(BeTrue())
+		Expect(k8sClient.Get(ctx, attachmentKey, stored)).To(Succeed())
+		Expect(stored.DeletionTimestamp).NotTo(BeNil())
+		Expect(controllerutil.ContainsFinalizer(bareMetalInstance, BareMetalInstanceNetworkingFinalizer)).To(BeTrue())
 	})
 
-	It("does not enter offboard shutdown when NetworkingProvider is nil", func() {
-		Expect(reconciler.NetworkingProvider).To(BeNil(), "precondition: provider must be nil")
+	It("powers off before releasing networking ownership when the attachment is absent", func() {
+		reconciler.NetworkingEnabled = true
+		bareMetalInstance.Name = "offboard-no-attachment-test-bmi"
+		controllerutil.AddFinalizer(bareMetalInstance, BareMetalInstanceNetworkingFinalizer)
+		Expect(k8sClient.Create(ctx, bareMetalInstance)).To(Succeed())
+		defer func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, bareMetalInstance))).To(Succeed())
+		}()
 
 		mockMgmtClient.getPowerStateFunc = func(_ context.Context, _ string) (*management.PowerStatus, error) {
 			return &management.PowerStatus{State: management.PowerOn, IsTransitioning: false}, nil
 		}
 
-		// The handleDeletion guard: NetworkAttachments > 0 && ManagementClient != nil && NetworkingProvider != nil
-		// With NetworkingProvider nil, the offboard shutdown block is skipped entirely.
-		// Verify by checking that even with a powered-on host, no power-off is triggered.
-		Expect(bareMetalInstance.Spec.NetworkAttachments).ToNot(BeEmpty(),
-			"precondition: BMI must have network attachments")
-		Expect(reconciler.ManagementClient).NotTo(BeNil(),
-			"precondition: management client must be set")
+		result, err := reconciler.handleDeletion(ctx, bareMetalInstance)
 
-		// Directly verify the guard condition that was changed
-		shouldRunOffboard := len(bareMetalInstance.Spec.NetworkAttachments) > 0 &&
-			reconciler.ManagementClient != nil &&
-			reconciler.NetworkingProvider != nil
-		Expect(shouldRunOffboard).To(BeFalse(),
-			"offboard shutdown guard must be false when NetworkingProvider is nil")
-		Expect(setPowerCallCount).To(Equal(0), "must not power off when networking is disabled")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+		Expect(setPowerCallCount).To(Equal(1))
+		Expect(setPowerTarget).To(Equal(management.PowerOff))
+		Expect(bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionNetworkOffboardComplete)).NotTo(BeNil())
+		Expect(controllerutil.ContainsFinalizer(bareMetalInstance, BareMetalInstanceNetworkingFinalizer)).
+			To(BeTrue(), "networking finalizer remains until offboard completes")
+	})
+
+	It("still offboards when networking provisioning is disabled but cleanup is owned", func() {
+		Expect(reconciler.NetworkingEnabled).To(BeFalse(), "precondition: networking must be disabled")
+		bareMetalInstance.Name = "offboard-disabled-networking-bmi"
+		controllerutil.AddFinalizer(bareMetalInstance, BareMetalInstanceNetworkingFinalizer)
+		Expect(k8sClient.Create(ctx, bareMetalInstance)).To(Succeed())
+		defer func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, bareMetalInstance))).To(Succeed())
+		}()
+
+		mockMgmtClient.getPowerStateFunc = func(_ context.Context, _ string) (*management.PowerStatus, error) {
+			return &management.PowerStatus{State: management.PowerOn, IsTransitioning: false}, nil
+		}
+
+		result, err := reconciler.handleDeletion(ctx, bareMetalInstance)
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+		Expect(setPowerCallCount).To(Equal(1), "owned networking cleanup still powers off when the flag is off")
+		Expect(setPowerTarget).To(Equal(management.PowerOff))
 	})
 })
 
@@ -2513,6 +3699,7 @@ var _ = Describe("BareMetalInstance networking feature gate (OSAC_ENABLE_NETWORK
 		bareMetalInstance *v1alpha1.BareMetalInstance
 
 		triggerRestartCallCount int
+		powerStateRequests      []management.PowerState
 	)
 
 	BeforeEach(func() {
@@ -2520,8 +3707,13 @@ var _ = Describe("BareMetalInstance networking feature gate (OSAC_ENABLE_NETWORK
 		mockMgmtClient = &mockManagementClient{}
 
 		triggerRestartCallCount = 0
+		powerStateRequests = nil
 		mockMgmtClient.triggerRestartFunc = func(_ context.Context, _ string) error {
 			triggerRestartCallCount++
+			return nil
+		}
+		mockMgmtClient.setPowerStateFunc = func(_ context.Context, _ string, target management.PowerState) error {
+			powerStateRequests = append(powerStateRequests, target)
 			return nil
 		}
 		mockMgmtClient.isRestartCompleteFunc = func(_ context.Context, _ string) (bool, error) {
@@ -2556,31 +3748,36 @@ var _ = Describe("BareMetalInstance networking feature gate (OSAC_ENABLE_NETWORK
 			reconciler = NewBareMetalInstanceReconciler(
 				k8sClient, k8sClient.Scheme(),
 				nil, mockMgmtClient,
-				nil, nil, nil, nil,
+				nil, false,
 				0, 0, 5*time.Second, 5*time.Second, 0,
 			)
 		})
 
-		It("skips move, reboot, and IP discovery in reconcileNetworkProvisionAndDiscovery", func() {
+		It("reports disabled network phases without requesting a handoff power-off", func() {
 			result, err := reconciler.reconcileNetworkProvisionAndDiscovery(ctx, bareMetalInstance)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result).To(Equal(ctrl.Result{}))
-			Expect(triggerRestartCallCount).To(Equal(0), "must not reboot when networking is disabled")
+			Expect(powerStateRequests).NotTo(ContainElement(management.PowerOff),
+				"disabled networking must not request a handoff power-off")
 
-			netCond := bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionNetworkAttachmentsReady)
-			Expect(netCond).NotTo(BeNil())
-			Expect(netCond.Status).To(Equal(metav1.ConditionTrue))
-			Expect(netCond.Reason).To(Equal("Skipped"))
+			expectNetworkingProvisioningDisabledConditions(bareMetalInstance)
+		})
 
-			handoffCond := bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete)
-			Expect(handoffCond).NotTo(BeNil())
-			Expect(handoffCond.Status).To(Equal(metav1.ConditionTrue))
-			Expect(handoffCond.Reason).To(Equal("Skipped"))
+		It("normalizes legacy True/Skipped network conditions", func() {
+			for _, conditionType := range []v1alpha1.BareMetalInstanceConditionType{
+				v1alpha1.HostConditionNetworkAttachmentsReady,
+				v1alpha1.HostConditionNetworkHandoffComplete,
+				v1alpha1.HostConditionIPDiscoveryComplete,
+			} {
+				bareMetalInstance.SetStatusCondition(conditionType,
+					metav1.ConditionTrue, "Skipped", "Networking provisioning disabled")
+			}
 
-			ipCond := bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionIPDiscoveryComplete)
-			Expect(ipCond).NotTo(BeNil())
-			Expect(ipCond.Status).To(Equal(metav1.ConditionTrue))
-			Expect(ipCond.Reason).To(Equal("Skipped"))
+			result, err := reconciler.reconcileNetworkProvisionAndDiscovery(ctx, bareMetalInstance)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result).To(Equal(ctrl.Result{}))
+
+			expectNetworkingProvisioningDisabledConditions(bareMetalInstance)
 		})
 	})
 
@@ -2589,20 +3786,47 @@ var _ = Describe("BareMetalInstance networking feature gate (OSAC_ENABLE_NETWORK
 			reconciler = NewBareMetalInstanceReconciler(
 				k8sClient, k8sClient.Scheme(),
 				nil, mockMgmtClient,
-				nil, &mockProvisioningProvider{}, nil, nil,
+				nil, true,
 				0, 0, 5*time.Second, 5*time.Second, 0,
 			)
 		})
 
-		It("triggers the handoff reboot (not skipped)", func() {
-			result, err := reconciler.reconcileNetworkHandoffReboot(ctx, bareMetalInstance)
+		It("persists the handoff power-cycle step (not skipped)", func() {
+			result, err := reconciler.reconcileNetworkHandoffPowerCycle(ctx, bareMetalInstance)
 			Expect(err).NotTo(HaveOccurred())
 
 			handoffCond := bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionNetworkHandoffComplete)
 			Expect(handoffCond).NotTo(BeNil(), "handoff condition must be set when networking is enabled")
-			Expect(handoffCond.Reason).To(Equal(v1alpha1.HostConditionReasonProgressing))
-			Expect(triggerRestartCallCount).To(Equal(1), "must trigger reboot when networking is enabled")
+			Expect(handoffCond.Reason).To(Equal(v1alpha1.HostConditionReasonPoweringOff))
+			Expect(triggerRestartCallCount).To(BeZero(), "handoff must not use restart APIs")
 			Expect(result.RequeueAfter).To(BeNumerically(">", 0))
 		})
 	})
 })
+
+func expectNetworkingProvisioningDisabledConditions(bareMetalInstance *v1alpha1.BareMetalInstance) {
+	for _, expected := range []struct {
+		conditionType v1alpha1.BareMetalInstanceConditionType
+		message       string
+	}{
+		{
+			conditionType: v1alpha1.HostConditionNetworkAttachmentsReady,
+			message:       "Network attachment provisioning is disabled; no attachment was created",
+		},
+		{
+			conditionType: v1alpha1.HostConditionNetworkHandoffComplete,
+			message:       "Network handoff is disabled; no host power cycle was requested",
+		},
+		{
+			conditionType: v1alpha1.HostConditionIPDiscoveryComplete,
+			message:       "IP lease discovery is disabled; no lease was queried",
+		},
+	} {
+		condition := bareMetalInstance.GetStatusCondition(expected.conditionType)
+		Expect(condition).NotTo(BeNil(), string(expected.conditionType))
+		Expect(condition.Status).To(Equal(metav1.ConditionTrue), string(expected.conditionType))
+		Expect(condition.Reason).To(
+			Equal(v1alpha1.HostConditionReasonProvisioningDisabled), string(expected.conditionType))
+		Expect(condition.Message).To(Equal(expected.message), string(expected.conditionType))
+	}
+}
