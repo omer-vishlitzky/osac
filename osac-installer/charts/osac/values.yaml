@@ -489,6 +489,13 @@ aap:
         # The installer blocks changes to these DNS settings while Clusters exist.
         DNS_CLASS: "dns.route53.dns"
         DNS_ZONE: ""
+        # For RFC 2136 dynamic DNS, set DNS_CLASS to "dns.rfc2136.dns" and
+        # configure the server and TSIG key:
+        # DNS_RFC2136_SERVER: "192.0.2.53"
+        # DNS_RFC2136_PORT: "53"
+        # DNS_RFC2136_PROTOCOL: "tcp"
+        # DNS_RFC2136_KEY_NAME: "osac-update"
+        # DNS_RFC2136_KEY_ALGORITHM: "hmac-sha256"
         EXTERNAL_ACCESS_BASE_DOMAIN: ""
         EXTERNAL_ACCESS_SUPPORTED_BASE_DOMAINS: ""
         # Provider-reserved IPv4 range (first-last) for guest ingress VIPs.
@@ -501,6 +508,7 @@ aap:
       secret:
         AWS_ACCESS_KEY_ID: ""
         AWS_SECRET_ACCESS_KEY: ""
+        # DNS_RFC2136_KEY_SECRET: ""   # base64 TSIG secret for dns.rfc2136.dns
     # ConfigMap and Secret network-fulfillment-ig: network manager settings
     # and credentials, written verbatim. Keys start with the registration
     # name in upper case (for example NETRIS_CONTROLLER_URL). Required with
