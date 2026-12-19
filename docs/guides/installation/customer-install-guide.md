@@ -3203,6 +3203,63 @@ Do not change `DNS_CLASS`, `DNS_ZONE`, `EXTERNAL_ACCESS_BASE_DOMAIN`, or
 On a later upgrade, keep `DNS_CLASS: dns.noop.dns` in the values file. Helm
 reconciles the `ConfigMap` from those values.
 
+### 8.4.1 Installing with RFC 2136 DNS
+
+Use `dns.rfc2136.dns` when OSAC should create and delete CaaS records on a
+BIND or compatible DNS server. The server must accept RFC 2136 dynamic updates
+signed with a TSIG key.
+
+**Procedure**
+
+1. In `my-values.yaml`, set the DNS backend, domains, server, and key name:
+
+   ```yaml
+   aap:
+     instanceGroups:
+       clusterFulfillment:
+         enabled: true
+         config:
+           DNS_CLASS: dns.rfc2136.dns
+           DNS_ZONE: "<dns_zone>"
+           DNS_RFC2136_SERVER: "<dns_server_ip>"
+           DNS_RFC2136_PORT: "53"
+           DNS_RFC2136_PROTOCOL: "tcp"
+           DNS_RFC2136_KEY_NAME: "<tsig_key_name>"
+           DNS_RFC2136_KEY_ALGORITHM: "hmac-sha256"
+           EXTERNAL_ACCESS_BASE_DOMAIN: "<guest_domain>"
+           HOSTED_CLUSTER_BASE_DOMAIN: "<guest_domain>"
+           EXTERNAL_ACCESS_SUPPORTED_BASE_DOMAINS: "<guest_domain>"
+         secret:
+           DNS_RFC2136_KEY_SECRET: "<base64_tsig_secret>"
+   ```
+
+   `DNS_RFC2136_SERVER` accepts an IPv4 or IPv6 address, not a host name.
+   `DNS_ZONE` must be the zone configured on the DNS server. The TSIG key must
+   be allowed to update that zone.
+
+2. Install or upgrade OSAC. See [Section 4.3](#43-installing-osac).
+
+3. Confirm the values took:
+
+   ```console
+   oc get cm cluster-fulfillment-ig -n "$NS" \
+       -o jsonpath='{.data.DNS_CLASS}{"\n"}{.data.DNS_RFC2136_SERVER}{"\n"}'
+   ```
+
+   Expected output:
+
+   ```text
+   dns.rfc2136.dns
+   <dns_server_ip>
+   ```
+
+4. Create a Cluster and verify that its `api`, `api-int`, and `*.apps` records
+   appear in the DNS zone. Delete the Cluster and verify that the records are
+   removed.
+
+Do not change `DNS_CLASS`, `DNS_ZONE`, `EXTERNAL_ACCESS_BASE_DOMAIN`, or
+`HOSTED_CLUSTER_BASE_DOMAIN` while any Cluster exists.
+
 ### 8.5 Additional resources
 
 - Fabric Manager build, handover, and conformance run:

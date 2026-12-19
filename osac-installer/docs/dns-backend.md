@@ -12,6 +12,7 @@ For general AAP configuration see [AAP Configuration](aap-configuration.md).
 | `DNS_CLASS` | Collection | Description |
 |-------------|------------|-------------|
 | `dns.route53.dns` (default) | `dns.route53` | AWS Route 53 |
+| `dns.rfc2136.dns` | `dns.rfc2136` | RFC 2136 dynamic updates with TSIG, for BIND and compatible servers |
 | `dns.noop.dns` | `dns.noop` | No-op — skips DNS record management |
 
 The **noop** backend performs no DNS create or delete operations. It
@@ -52,6 +53,33 @@ Values must be plaintext — the script base64-encodes them automatically.
 
 The AWS IAM user or role must have permissions to create, modify, and delete
 records in the target Route 53 hosted zone.
+
+## RFC 2136 Configuration
+
+The RFC 2136 backend updates a DNS server directly. It works with BIND and
+other servers that accept RFC 2136 dynamic updates signed with a TSIG key.
+
+Set `DNS_CLASS` to `dns.rfc2136.dns` and configure these ConfigMap variables:
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `DNS_RFC2136_SERVER` | — | IPv4 or IPv6 address of the primary DNS server. Required. |
+| `DNS_RFC2136_PORT` | `53` | DNS server port. |
+| `DNS_RFC2136_PROTOCOL` | `tcp` | Transport for updates, `tcp` or `udp`. |
+| `DNS_RFC2136_KEY_NAME` | — | TSIG key name in DNS name form. Required. |
+| `DNS_RFC2136_KEY_ALGORITHM` | `hmac-sha256` | `hmac-sha224`, `hmac-sha256`, `hmac-sha384`, or `hmac-sha512`. |
+| `DNS_SERVER` | — | Optional server for the unsigned readiness query. Accepts an IP address or host name. |
+| `DNS_ZONE` | `EXTERNAL_ACCESS_BASE_DOMAIN` | Zone configured on the DNS server. |
+
+Set the TSIG secret in the Secret variables:
+
+| Variable | Description |
+|----------|-------------|
+| `DNS_RFC2136_KEY_SECRET` | Base64-encoded TSIG secret. Required. |
+
+The DNS server must allow signed updates for the zone from the OSAC AAP
+workers. The driver validates the server, key name, algorithm, and record
+names before it sends an update.
 
 ## DNS Interface
 

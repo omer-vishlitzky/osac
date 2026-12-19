@@ -61,6 +61,12 @@ file and they are applied during `make install-osac`.
 | `HOSTED_CLUSTER_INFRASTRUCTURE_AVAILABILITY_POLICY` | `HighlyAvailable` | Infrastructure HA policy |
 | `DNS_CLASS` | `dns.route53.dns` | DNS backend driver role (see [DNS Backend](dns-backend.md)). Cannot change while a Cluster exists. |
 | `DNS_ZONE` | `EXTERNAL_ACCESS_BASE_DOMAIN` | Authoritative DNS zone for record management; it may differ from the base domain. Cannot change while a Cluster exists. |
+| `DNS_SERVER` | — | Optional DNS server for the unsigned readiness query. Accepts an IP address or host name. |
+| `DNS_RFC2136_SERVER` | — | RFC 2136 primary DNS server address. Required with `dns.rfc2136.dns`. |
+| `DNS_RFC2136_PORT` | `53` | RFC 2136 server port. |
+| `DNS_RFC2136_PROTOCOL` | `tcp` | RFC 2136 transport, `tcp` or `udp`. |
+| `DNS_RFC2136_KEY_NAME` | — | TSIG key name. Required with `dns.rfc2136.dns`. |
+| `DNS_RFC2136_KEY_ALGORITHM` | `hmac-sha256` | TSIG algorithm: `hmac-sha224`, `hmac-sha256`, `hmac-sha384`, or `hmac-sha512`. |
 | `CI_GUEST_INGRESS_IP_RANGE` | — | Provider-reserved IPv4 range (`first-last`) for guest ingress VIPs. Required by the CI CaaS template (`osac.templates.ocp_ci_small`): each ClusterOrder claims one address from the range for its `*.apps` record. Guest cluster provisioning fails loudly when it is missing |
 
 When CaaS and the cluster-fulfillment instance group are enabled, the chart
@@ -93,6 +99,7 @@ Kubernetes Secret. Do not pre-encode them.
 |----------|-------------|
 | `AWS_ACCESS_KEY_ID` | AWS credentials for Route53 DNS |
 | `AWS_SECRET_ACCESS_KEY` | AWS credentials for Route53 DNS |
+| `DNS_RFC2136_KEY_SECRET` | Base64-encoded TSIG secret for `dns.rfc2136.dns` |
 
 Network manager credentials go in `aap.instanceGroups.networkFulfillment.secret`
 (Secret `network-fulfillment-ig`).

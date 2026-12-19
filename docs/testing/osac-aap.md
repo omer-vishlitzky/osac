@@ -20,6 +20,10 @@ in `osac-aap/Makefile`.
 
 ## Focused harness boundaries
 
+- RFC2136 driver validation and update behavior: run
+  `uv run --group development pytest tests/unit/test_dns_rfc2136.py` from
+  `osac-aap/`. The suite uses an in-memory RFC 2136 server and checks TSIG
+  validation, record updates, and error handling without a live DNS server.
 - HostedCluster creation without MCE addon APIs, opt-in ACM registration,
   ownership validation and teardown attribution: run `uv run --group development pytest tests/unit/test_hosted_cluster_acm_workflow.py tests/unit/test_hosted_cluster_acm_registration.py tests/unit/test_hosted_cluster_delete_order.py`.
   The tests run Ansible with recording Kubernetes modules and check task wiring;
