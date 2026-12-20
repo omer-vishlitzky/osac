@@ -64,6 +64,7 @@ export const isInboxNotification = (notification: Pick<Notification, 'spec'>): b
 
 type NotificationsListFilterCriteria = {
   kind?: NotificationKind;
+  kinds?: NotificationKind[];
   scope?: NotificationScope;
   severity?: NotificationSeverity[];
   state?: NotificationState[];
@@ -137,6 +138,7 @@ export const notificationsListFilter = (
   const search = criteria.search?.trim();
   const hasCriteria = Boolean(
     criteria.kind !== undefined ||
+    criteria.kinds?.length ||
     criteria.scope !== undefined ||
     criteria.severity?.length ||
     criteria.state?.length ||
@@ -153,6 +155,9 @@ export const notificationsListFilter = (
 
     if (criteria.kind !== undefined) {
       clauses.push(filter.field('spec.kind').equals(criteria.kind));
+    }
+    if (criteria.kinds?.length) {
+      clauses.push(filter.field('spec.kind').isIn(criteria.kinds));
     }
     if (criteria.scope !== undefined) {
       clauses.push(filter.field('spec.scope').equals(criteria.scope));
